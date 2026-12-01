@@ -34,6 +34,10 @@ jobs:
           else
             echo "dir=packages/2s-sdk" >> $GITHUB_OUTPUT
           fi
+      # npm trusted publishing (GitHub OIDC via id-token: write, no long-lived
+      # token) needs npm CLI >= 11.5.1; Node 22 ships npm 10. With a trusted
+      # publisher configured on npmjs.com, OIDC is used and NPM_TOKEN is ignored.
+      - run: npm install -g npm@11
       - run: npm install --no-package-lock
         working-directory: ${{ steps.pkg.outputs.dir }}
       - run: npm run build
