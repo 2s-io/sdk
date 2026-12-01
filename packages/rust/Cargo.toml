@@ -2,7 +2,7 @@
 name = "twosio"
 version = "0.1.0"
 edition = "2021"
-authors = ["Josh Alley <josh@alley.io>"]
+authors = ["Josh Alley <alley@2s.io>"]
 license = "MIT"
 description = "Rust client for 2s.io — pay-per-call AI agent APIs on Base via x402."
 homepage = "https://2s.io"
