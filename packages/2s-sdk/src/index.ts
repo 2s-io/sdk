@@ -80,7 +80,18 @@ export interface TwoSConfig {
    */
   maxPriceUsd?: number
   /**
-   * Optional hook fired before payment is signed. Return `false` to abort.
+   * Addresses this client is allowed to pay. Defaults to the 2s.io treasury
+   * (`TWOS_TREASURY`): a 402 asking for payment to ANY other address is
+   * refused locally with `PaymentRefusedError` (code `PAYTO_NOT_ALLOWED`)
+   * before anything is signed — so a compromised server, a malicious proxy
+   * behind `baseUrl`, or a lookalike domain can't redirect your funds.
+   * Only override this if you run your own compatible server. EVM addresses
+   * compare case-insensitively; Solana addresses exactly.
+   */
+  allowedPayTo?: readonly string[]
+  /**
+   * Optional hook fired before payment is signed, with the exact
+   * requirement that will be signed. Return `false` to abort.
    */
   onPaymentRequested?: (info: {
     url: string
@@ -107,15 +118,65 @@ export interface CallResult<T> {
   costUsd: number
 }
 
+export type PaymentRefusedCode = 'PAYTO_NOT_ALLOWED' | 'PRICE_CEILING' | 'HOOK_DENIED'
+
 export class PaymentRefusedError extends Error {
   constructor(
     message: string,
     public readonly url: string,
     public readonly advertisedUsd: number,
+    /** Why the payment was refused (undefined only for legacy callers). */
+    public readonly code?: PaymentRefusedCode,
   ) {
     super(message)
     this.name = 'PaymentRefusedError'
   }
+}
+
+/**
+ * The 2s.io treasury — the ONLY addresses 2s.io ever asks to be paid. Also
+ * published at https://2s.io/.well-known/x402 and in lib/payments/treasury.ts
+ * server-side. Rotating it requires a new SDK release, on purpose: an
+ * attacker would have to compromise both the server and this package.
+ */
+export const TWOS_TREASURY = {
+  evm: '0x2b6D4988Db4723E6908Db86Ab2b8dFBc51FC32C5',
+  solana: 'TW6ntaGzvj63ZgPjszd4FCGmVTGfzv1MAYZbjYcyWhn',
+} as const
+
+/** Minimal shape of an x402 v2 `accepts[]` entry. */
+export interface PaymentOption {
+  scheme: string
+  network: string
+  amount: string
+  payTo: string
+  [k: string]: unknown
+}
+
+function payToAllowed(option: PaymentOption, allowed: readonly string[]): boolean {
+  if (typeof option.payTo !== 'string' || option.payTo.length === 0) return false
+  const evm = option.network.startsWith('eip155:')
+  return allowed.some((a) => (evm ? a.toLowerCase() === option.payTo.toLowerCase() : a === option.payTo))
+}
+
+/**
+ * Pure: choose the `accepts[]` entry this client will sign — the first one
+ * (server order) that it has a signer for AND that pays an allowed address.
+ * Returns why nothing qualified otherwise. Exported for tests/advanced use.
+ */
+export function selectPaymentOption(
+  accepts: readonly PaymentOption[],
+  opts: { evm: boolean; solana: boolean; allowedPayTo: readonly string[] },
+): { option: PaymentOption } | { error: 'NO_SUPPORTED_NETWORK' | 'PAYTO_NOT_ALLOWED'; rejected?: PaymentOption } {
+  const signable = accepts.filter(
+    (a) =>
+      a?.scheme === 'exact' &&
+      typeof a.network === 'string' &&
+      ((opts.evm && a.network.startsWith('eip155:')) || (opts.solana && a.network.startsWith('solana:'))),
+  )
+  if (signable.length === 0) return { error: 'NO_SUPPORTED_NETWORK' }
+  const option = signable.find((a) => payToAllowed(a, opts.allowedPayTo))
+  return option ? { option } : { error: 'PAYTO_NOT_ALLOWED', rejected: signable[0] }
 }
 
 export class TwoSError extends Error {
@@ -495,17 +556,40 @@ export class TwoS {
     if (!required.accepts?.length) {
       throw new TwoSError('402 missing accepts[]', 402, 'BAD_402', url)
     }
-    const requirement = required.accepts[0]
-    if (!requirement) {
-      throw new TwoSError('402 accepts[0] missing', 402, 'BAD_402', url)
+    // Pick the exact entry we will sign, so every check below (payee pin,
+    // price ceiling, hook) applies to what actually gets signed.
+    const picked = selectPaymentOption(required.accepts as unknown as PaymentOption[], {
+      evm: Boolean(this.config.signer),
+      solana: Boolean(this._solanaSecretBytes),
+      allowedPayTo: this.config.allowedPayTo ?? [TWOS_TREASURY.evm, TWOS_TREASURY.solana],
+    })
+    if ('error' in picked) {
+      if (picked.error === 'PAYTO_NOT_ALLOWED') {
+        const r = picked.rejected!
+        throw new PaymentRefusedError(
+          `@2sio/sdk: refusing to pay ${String(r.payTo).slice(0, 80)} on ${r.network} — not a 2s.io treasury address. ` +
+            'If you run your own compatible server, pass allowedPayTo.',
+          url,
+          Number(r.amount) / 1_000_000,
+          'PAYTO_NOT_ALLOWED',
+        )
+      }
+      throw new TwoSError(
+        '402 offers no payment option this client can sign (configure an EVM signer or solanaPrivateKey).',
+        402,
+        'NO_SUPPORTED_NETWORK',
+        url,
+      )
     }
+    const requirement = picked.option
     const amountUsd = Number(requirement.amount) / 1_000_000
     const maxPrice = this.config.maxPriceUsd ?? DEFAULT_MAX_PRICE
-    if (Number.isFinite(maxPrice) && amountUsd > maxPrice) {
+    if (!Number.isFinite(amountUsd) || amountUsd < 0 || (Number.isFinite(maxPrice) && amountUsd > maxPrice)) {
       throw new PaymentRefusedError(
         `@2sio/sdk: endpoint advertised $${amountUsd} > maxPriceUsd $${maxPrice}`,
         url,
         amountUsd,
+        'PRICE_CEILING',
       )
     }
     if (this.config.onPaymentRequested) {
@@ -520,11 +604,16 @@ export class TwoS {
           '@2sio/sdk: payment refused by onPaymentRequested hook',
           url,
           amountUsd,
+          'HOOK_DENIED',
         )
       }
     }
 
-    const payload = await http.createPaymentPayload(required)
+    // Hand the x402 client ONLY the vetted entry, so it can't pick another.
+    const payload = await http.createPaymentPayload({
+      ...required,
+      accepts: [requirement as unknown as (typeof required.accepts)[number]],
+    })
     const sigHeaders = http.encodePaymentSignatureHeader(payload)
     res = await fetch(url, {
       method: input.method,

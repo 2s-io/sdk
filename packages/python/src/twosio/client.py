@@ -51,12 +51,63 @@ class TwoSError(Exception):
 
 
 class PaymentRefusedError(Exception):
-    """Local refusal — price exceeded ``max_price_usd`` or hook denied."""
+    """Local refusal, before anything is signed.
 
-    def __init__(self, message: str, url: str, advertised_usd: float):
+    ``code`` is ``"PAYTO_NOT_ALLOWED"`` (payee is not the 2s.io treasury /
+    ``allowed_pay_to``), ``"PRICE_CEILING"`` (above ``max_price_usd``) or
+    ``"HOOK_DENIED"`` (``on_payment_requested`` returned False).
+    """
+
+    def __init__(self, message: str, url: str, advertised_usd: float, code: Optional[str] = None):
         super().__init__(message)
         self.url = url
         self.advertised_usd = advertised_usd
+        self.code = code
+
+
+# The 2s.io treasury — the ONLY addresses 2s.io ever asks to be paid (also
+# published at https://2s.io/.well-known/x402). A 402 naming any other payee is
+# refused locally, so a compromised server, a malicious proxy behind base_url,
+# or a lookalike domain can't redirect funds. Rotating it needs a new release.
+TWOS_TREASURY = {
+    "evm": "0x2b6D4988Db4723E6908Db86Ab2b8dFBc51FC32C5",
+    "solana": "TW6ntaGzvj63ZgPjszd4FCGmVTGfzv1MAYZbjYcyWhn",
+}
+
+
+def _field(opt: Any, *names: str) -> Any:
+    for n in names:
+        v = opt.get(n) if isinstance(opt, dict) else getattr(opt, n, None)
+        if v is not None:
+            return v
+    return None
+
+
+def select_payment_option(accepts: list, *, evm: bool, solana: bool, allowed_pay_to: list) -> tuple:
+    """Pick the ``accepts[]`` entry this client will sign.
+
+    The first entry (server order) that it has a signer for AND that pays an
+    allowed address. Returns ``(option, None)`` or ``(None, error)`` where error
+    is ``"NO_SUPPORTED_NETWORK"`` or ``"PAYTO_NOT_ALLOWED"``. EVM addresses
+    compare case-insensitively, Solana exactly.
+    """
+    signable = []
+    for a in accepts:
+        network = str(_field(a, "network") or "")
+        if _field(a, "scheme") != "exact":
+            continue
+        if (evm and network.startswith("eip155:")) or (solana and network.startswith("solana:")):
+            signable.append(a)
+    if not signable:
+        return None, "NO_SUPPORTED_NETWORK"
+    for a in signable:
+        pay_to = _field(a, "pay_to", "payTo")
+        if not isinstance(pay_to, str) or not pay_to:
+            continue
+        is_evm = str(_field(a, "network")).startswith("eip155:")
+        if any((x.lower() == pay_to.lower()) if is_evm else (x == pay_to) for x in allowed_pay_to):
+            return a, None
+    return None, "PAYTO_NOT_ALLOWED"
 
 
 @dataclass
@@ -6799,7 +6850,12 @@ class TwoS:
         base_url: Override the default ``https://2s.io`` host.
         max_price_usd: Optional local ceiling on per-call payment. No default cap
             (some endpoints are intentionally premium); set this to opt in.
-        on_payment_requested: Optional ``(info) -> bool`` hook fired before signing.
+        on_payment_requested: Optional ``(info) -> bool`` hook fired before signing,
+            with the exact entry that will be signed.
+        allowed_pay_to: Addresses this client may pay. Defaults to the 2s.io
+            treasury (``TWOS_TREASURY``); any other payee raises
+            ``PaymentRefusedError`` (code ``PAYTO_NOT_ALLOWED``) before signing.
+            Only override if you run your own compatible server.
     """
 
     def __init__(
@@ -6814,6 +6870,7 @@ class TwoS:
         on_payment_requested: Optional[Callable[[dict], bool]] = None,
         timeout: float = 30.0,
         trial: bool = False,
+        allowed_pay_to: Optional[list] = None,
     ):
         if private_key is not None and signer is not None:
             raise ValueError("TwoS accepts private_key= OR signer=, not both.")
@@ -6840,6 +6897,7 @@ class TwoS:
         self.base_url = base_url.rstrip("/")
         self.max_price_usd = max_price_usd
         self.on_payment_requested = on_payment_requested
+        self.allowed_pay_to = list(allowed_pay_to) if allowed_pay_to is not None else [TWOS_TREASURY["evm"], TWOS_TREASURY["solana"]]
         self._http: Optional[httpx.Client] = None
         self._timeout = timeout
         self._x402_client = None  # lazy
@@ -7051,17 +7109,40 @@ class TwoS:
         required = http_helper.get_payment_required_response(get_header, body_json)
         if not required.accepts:
             raise TwoSError("402 missing accepts[]", 402, "BAD_402", url)
-        accepts = required.accepts[0]
+        # Pick the exact entry we will sign, so every check below (payee pin,
+        # price ceiling, hook) applies to what actually gets signed.
+        accepts, err = select_payment_option(
+            list(required.accepts),
+            evm=self.signer is not None,
+            solana=self._solana_private_key is not None,
+            allowed_pay_to=self.allowed_pay_to,
+        )
+        if err == "PAYTO_NOT_ALLOWED":
+            bad = next((a for a in required.accepts if _field(a, "scheme") == "exact"), required.accepts[0])
+            bad_amount = int(_field(bad, "amount") or 0) / 1_000_000
+            raise PaymentRefusedError(
+                f"refusing to pay {str(_field(bad, 'pay_to', 'payTo'))[:80]} on {_field(bad, 'network')} — "
+                "not a 2s.io treasury address. If you run your own compatible server, pass allowed_pay_to=.",
+                url, bad_amount, "PAYTO_NOT_ALLOWED",
+            )
+        if err is not None:
+            raise TwoSError(
+                "402 offers no payment option this client can sign (configure private_key= or solana_private_key=).",
+                402, "NO_SUPPORTED_NETWORK", url,
+            )
         amount_usd = int(accepts.amount) / 1_000_000
-        if amount_usd > self.max_price_usd:
+        if amount_usd < 0 or amount_usd > self.max_price_usd:
             raise PaymentRefusedError(
                 f"price ${amount_usd} > max_price_usd ${self.max_price_usd}",
-                url, amount_usd,
+                url, amount_usd, "PRICE_CEILING",
             )
         if self.on_payment_requested is not None:
             info = {"url": url, "amount_usd": amount_usd, "network": accepts.network, "pay_to": accepts.pay_to}
             if not self.on_payment_requested(info):
-                raise PaymentRefusedError("on_payment_requested denied", url, amount_usd)
+                raise PaymentRefusedError("on_payment_requested denied", url, amount_usd, "HOOK_DENIED")
+
+        # Hand the x402 client ONLY the vetted entry, so it can't pick another.
+        required = required.model_copy(update={"accepts": [accepts]})
 
         # x402Client.create_payment_payload is async-only. We need a sync
         # wrapper that works in BOTH plain-sync contexts AND inside an

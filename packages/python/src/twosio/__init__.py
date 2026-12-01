@@ -22,7 +22,7 @@ Example::
 
 from __future__ import annotations
 
-from .client import TwoS, TwoSError, PaymentRefusedError
+from .client import TwoS, TwoSError, PaymentRefusedError, TWOS_TREASURY, select_payment_option
 
-__all__ = ["TwoS", "TwoSError", "PaymentRefusedError"]
-__version__ = "1.82.0"
+__all__ = ["TwoS", "TwoSError", "PaymentRefusedError", "TWOS_TREASURY", "select_payment_option"]
+__version__ = "1.83.0"

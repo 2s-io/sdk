@@ -120,7 +120,8 @@ Live catalog: <https://2s.io/api/directory> · OpenAPI 3.1: <https://2s.io/api/o
 ## Safety
 
 - The SDK refuses to sign payments above `config.maxPriceUsd`. **There is no default cap** (`maxPriceUsd` defaults to `Infinity`) — set it to opt into a ceiling.
-- An optional `onPaymentRequested` hook lets you approve/deny each call.
+- An optional `onPaymentRequested` hook lets you approve/deny each call. It receives the exact option that will be signed (network, payTo, amount).
+- **Payee pinning:** the SDK only ever pays the 2s.io treasury (`TWOS_TREASURY`: Base `0x2b6D…32C5`, Solana `TW6n…yWhn`, also listed at `https://2s.io/.well-known/x402`). A 402 naming any other address is refused before anything is signed, even behind a custom `baseUrl`, so a proxy, lookalike domain, or compromised server can't redirect your funds. Self-hosting a compatible server? Pass `allowedPayTo: ['0x…']`.
 
 ```ts
 const client = new TwoS({
@@ -147,7 +148,7 @@ console.log(result.costUsd)              // 0.0048
 ## Errors
 
 - `TwoSError` — HTTP error from 2s.io (4xx/5xx after payment).
-- `PaymentRefusedError` — local refusal: price exceeded `maxPriceUsd` or the `onPaymentRequested` hook returned false.
+- `PaymentRefusedError` — local refusal before signing; `code` is `PAYTO_NOT_ALLOWED` (payee isn't the 2s.io treasury), `PRICE_CEILING` (above `maxPriceUsd`) or `HOOK_DENIED` (`onPaymentRequested` returned false).
 
 ## Networks
 

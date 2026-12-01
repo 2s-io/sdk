@@ -81,7 +81,8 @@ Full catalog: <https://2s.io/api/directory>. OpenAPI: <https://2s.io/api/openapi
 ## Safety
 
 - The client refuses to sign payments above `max_price_usd`. **There is no default cap** (`max_price_usd` defaults to `inf`) — set it to opt into a ceiling.
-- Optional `on_payment_requested` hook for per-call approval.
+- Optional `on_payment_requested` hook for per-call approval; it receives the exact option that will be signed.
+- **Payee pinning:** the client only ever pays the 2s.io treasury (`TWOS_TREASURY`, also listed at `https://2s.io/.well-known/x402`). A 402 naming any other address raises `PaymentRefusedError` (`code == "PAYTO_NOT_ALLOWED"`) before signing, even with a custom `base_url`. Self-hosting a compatible server? Pass `allowed_pay_to=["0x…"]`.
 
 ```python
 client = TwoS(
