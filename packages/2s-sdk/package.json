@@ -44,10 +44,10 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@x402/core": "^2.13.0",
-    "@x402/evm": "^2.13.0",
-    "@x402/svm": "^2.13.0",
-    "@solana/kit": "^5.0.0",
+    "@solana/kit": "^8.6.0",
+    "@x402/core": "^2.32.0",
+    "@x402/evm": "^2.32.0",
+    "@x402/svm": "^2.32.0",
     "viem": "^2.21.0"
   },
   "devDependencies": {
