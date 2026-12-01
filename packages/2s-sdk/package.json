@@ -1,6 +1,6 @@
 {
   "name": "@2sio/sdk",
-  "version": "1.83.0",
+  "version": "1.84.0",
   "description": "Typed TypeScript client for 2s.io — 575+ pay-per-call tools for AI agents — ground-truth data, AI gateway, and agent infra (storage, locks, queues, watchers). x402 USDC on Base/Solana, no API keys, upto usage billing, free trials.",
   "license": "MIT",
   "homepage": "https://2s.io",
@@ -48,7 +48,7 @@
     "@x402/core": "^2.32.0",
     "@x402/evm": "^2.32.0",
     "@x402/svm": "^2.32.0",
-    "viem": "^2.21.0"
+    "viem": "^2.0.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",

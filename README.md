@@ -142,7 +142,8 @@ Live catalog: <https://2s.io/api/directory>. OpenAPI 3.1: <https://2s.io/api/ope
 ## Safety
 
 - The SDK refuses to sign payments above a configurable `maxPriceUsd`. **There is no default cap** (`maxPriceUsd` defaults to `Infinity`) — set it to opt into a ceiling.
-- Every x402 payment is a single-use EIP-3009 authorization with a 60-second deadline. No allowances are issued; a leaked key can only spend what's in the wallet at the moment of signing, only at advertised prices.
+- The SDKs only sign payments to the 2s.io treasury, in USDC on Base or Solana, as a single-use EIP-3009 authorization (Base) or SPL transfer (Solana) for the advertised amount, with an authorization window of at most 300 seconds (2s.io advertises 60). Permit2 and other tokens are refused, so no allowance is ever granted. A leaked key can still spend whatever the wallet holds — fund agent wallets with only what they should spend.
+- The MCP server (`@2sio/mcp` ≥ 1.84.0) caps spend by default at $0.50 per call and $5 per session (`TWOS_MAX_PRICE_USD` / `TWOS_BUDGET_USD`).
 - Optional `onPaymentRequested` hook lets callers approve/deny each call programmatically.
 
 ## Repo layout

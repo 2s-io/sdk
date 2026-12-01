@@ -2,27 +2,63 @@ name: Publish PyPI
 
 # workflow_dispatch ONLY. The old release trigger double-fired once ensureRelease
 # (2026-06-09) started creating a GitHub Release on every mirror push.
+#
+# PyPI TRUSTED PUBLISHING (OIDC) — no PYPI_TOKEN. This only works once a
+# trusted publisher is registered on pypi.org for the `2sio` project
+# (Manage project -> Publishing -> Add a new publisher -> GitHub):
+#   Owner: 2s-io   Repository: sdk   Workflow: publish-pypi.yml   Environment: (blank)
+# After the first successful OIDC publish, delete the PYPI_TOKEN repo secret
+# and revoke the token on pypi.org.
+#
+# build   — no id-token; pinned build tooling; uploads dist/ as an artifact.
+# publish — id-token: write only; downloads dist/ and uploads it.
+
 on:
   workflow_dispatch:
 
+permissions: {}
+
+concurrency:
+  group: publish-pypi-2sio
+  cancel-in-progress: false
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: packages/python
-    permissions:
-      contents: read
-      id-token: write  # PyPI trusted publisher
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.11'
-      - run: pip install build twine
-      - run: python -m build
-      - name: Publish to PyPI
-        env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
-        run: twine upload dist/*
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      # Pinned build backend; --no-isolation so the pinned hatchling is the one used.
+      - run: python -m pip install --disable-pip-version-check build==1.6.1 hatchling==1.33.0
+      - run: python -m build --no-isolation
+      - run: ls -l dist && sha256sum dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist
+          path: packages/python/dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # PyPI trusted publishing
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          skip-existing: true

@@ -7,14 +7,14 @@
     "source": "github",
     "subfolder": "packages/2s-mcp"
   },
-  "version": "1.83.0",
+  "version": "1.84.0",
   "websiteUrl": "https://2s.io",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@2sio/mcp",
-      "version": "1.83.0",
+      "version": "1.84.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -26,6 +26,22 @@
           "format": "string",
           "isRequired": true,
           "isSecret": true
+        },
+        {
+          "name": "TWOS_MAX_PRICE_USD",
+          "description": "Per-call spending cap in USD (plain number, e.g. 0.50). Calls advertising a higher price are refused before signing. Default 0.50.",
+          "format": "number",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "0.50"
+        },
+        {
+          "name": "TWOS_BUDGET_USD",
+          "description": "Total USD this server process may spend before refusing further paid calls (resets on restart). Default 5.",
+          "format": "number",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "5"
         }
       ]
     }

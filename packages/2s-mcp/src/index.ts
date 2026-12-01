@@ -29,6 +29,16 @@ import { TwoS, type TwoSConfig } from '@2sio/sdk'
 import { createRequire } from 'node:module'
 
 import { buildToolList, type ToolDef } from './tools.js'
+import { DEFAULT_BUDGET_USD, DEFAULT_MAX_PRICE_USD, SessionBudget, UNTRUSTED_DATA_PREFIX } from './limits.js'
+
+export {
+  DEFAULT_BUDGET_USD,
+  DEFAULT_MAX_PRICE_USD,
+  SessionBudget,
+  parseCliArgs,
+  parseUsd,
+  resolveLimits,
+} from './limits.js'
 
 // Read from package.json at load time so initialize.serverInfo always
 // matches the published version. (Was a hand-pinned constant; it sat at
@@ -46,10 +56,42 @@ export interface CreateMcpServerOptions extends TwoSConfig {
   name?: string
   /** Server version. Defaults to the package version. */
   version?: string
+  /**
+   * Per-call USD ceiling. Defaults to `DEFAULT_MAX_PRICE_USD` ($0.50) — an
+   * MCP server is driven by a model, so it is capped by default. Pass a
+   * larger number to raise it.
+   */
+  maxPriceUsd?: number
+  /**
+   * Cumulative USD this server instance may spend before refusing further
+   * paid calls. Defaults to `DEFAULT_BUDGET_USD` ($5). Counted when a
+   * payment is approved for signing; resets when the process restarts.
+   */
+  budgetUsd?: number
 }
 
 export function createTwoSioMcpServer(opts: CreateMcpServerOptions): Server {
-  const client = new TwoS(opts)
+  const maxPriceUsd = opts.maxPriceUsd ?? DEFAULT_MAX_PRICE_USD
+  const budget = new SessionBudget(opts.budgetUsd ?? DEFAULT_BUDGET_USD)
+  if (!(maxPriceUsd >= 0)) throw new Error('@2sio/mcp: maxPriceUsd must be a non-negative number')
+  const userHook = opts.onPaymentRequested
+  const client = new TwoS({
+    ...opts,
+    maxPriceUsd,
+    onPaymentRequested: async (info) => {
+      const refuse = () =>
+        new Error(
+          `session budget exhausted: $${budget.spentUsd.toFixed(4)} of $${budget.limitUsd} spent, ` +
+            `this call costs $${info.amountUsd}. Raise TWOS_BUDGET_USD (or --budget) and restart the server to continue.`,
+        )
+      if (!budget.fits(info.amountUsd)) throw refuse()
+      if (userHook && !(await userHook(info))) return false
+      // Re-check + reserve synchronously (another call may have reserved
+      // while the user hook was awaiting).
+      if (!budget.reserve(info.amountUsd)) throw refuse()
+      return true
+    },
+  })
   const tools: ToolDef[] = buildToolList(client)
   const toolByName = new Map(tools.map((t) => [t.name, t]))
 
@@ -87,26 +129,37 @@ export function createTwoSioMcpServer(opts: CreateMcpServerOptions): Server {
         content: [
           {
             type: 'text',
-            text: JSON.stringify(
-              {
-                data: result.data,
-                cost_usd: result.costUsd,
-                settlement: result.settlement,
-                balance_usd: result.balanceUsd,
-              },
-              null,
-              2,
-            ),
+            // Results relay third-party content (web pages, filings, search
+            // hits). Label them so the host model treats them as data.
+            text:
+              UNTRUSTED_DATA_PREFIX +
+              JSON.stringify(
+                {
+                  data: result.data,
+                  cost_usd: result.costUsd,
+                  settlement: result.settlement,
+                  balance_usd: result.balanceUsd,
+                  session_spent_usd: Number(budget.spentUsd.toFixed(6)),
+                  session_budget_usd: budget.limitUsd,
+                },
+                null,
+                2,
+              ),
           },
         ],
       }
     } catch (err) {
+      const e = err as Error & { code?: string }
+      const hint =
+        e.code === 'PRICE_CEILING'
+          ? ` (per-call cap is $${maxPriceUsd}; raise TWOS_MAX_PRICE_USD or --max-price to allow it)`
+          : ''
       return {
         isError: true,
         content: [
           {
             type: 'text',
-            text: `2sio.${tool.name} failed: ${(err as Error).message}`,
+            text: `2sio.${tool.name} failed: ${String(e?.message ?? err).slice(0, 2000)}${hint}`,
           },
         ],
       }

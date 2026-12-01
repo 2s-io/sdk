@@ -46,3 +46,5 @@ any 2s deposit address. Use x402 per-call payment (above) instead.
 ```
 
 The server will refuse any tool call whose advertised price exceeds the cap, regardless of what the model requests.
+
+Since 1.84.0 the server is capped by default at $0.50 per call and $5 per server session. Set `TWOS_MAX_PRICE_USD` / `TWOS_BUDGET_USD` in `env` (or pass `--max-price` / `--budget`) to change them; an invalid value makes the server exit instead of running uncapped.

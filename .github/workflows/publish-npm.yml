@@ -3,6 +3,18 @@ name: Publish npm
 # workflow_dispatch ONLY — the daily release train dispatches sdk then mcp in
 # order. The old release trigger double-fired once ensureRelease (2026-06-09)
 # started creating a GitHub Release on every mirror push, racing the dispatches.
+#
+# Supply-chain layout (2026-11-30):
+#   build    — no id-token. `npm ci --ignore-scripts` from the committed
+#              package-lock.json, compile, `npm pack`, upload the tarball.
+#              Dependency code never runs with publish rights.
+#   publish  — id-token: write only. Downloads the tarball and publishes those
+#              exact bytes with npm trusted publishing (OIDC) + provenance.
+#              No checkout, no install, no build.
+#   registry — (mcp only) publishes server.json to the MCP registry with a
+#              pinned, sha256-verified mcp-publisher.
+# Every third-party action is pinned to a full commit SHA.
+
 on:
   workflow_dispatch:
     inputs:
@@ -14,58 +26,161 @@ on:
           - sdk
           - mcp
 
+permissions: {}
+
+concurrency:
+  group: publish-npm-${{ inputs.package }}
+  cancel-in-progress: false
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write  # for npm provenance
+    outputs:
+      name: ${{ steps.pkg.outputs.name }}
+      version: ${{ steps.pkg.outputs.version }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+      exists: ${{ steps.exists.outputs.exists }}
+    env:
+      PACKAGE: ${{ inputs.package }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
       - name: Determine package
         id: pkg
         run: |
-          if [ "${{ github.event.inputs.package }}" = "mcp" ]; then
-            echo "dir=packages/2s-mcp" >> $GITHUB_OUTPUT
+          case "$PACKAGE" in
+            sdk) dir=packages/2s-sdk ;;
+            mcp) dir=packages/2s-mcp ;;
+            *) echo "unknown package: $PACKAGE" >&2; exit 1 ;;
+          esac
+          test -f "$dir/package-lock.json" || { echo "$dir/package-lock.json missing — refusing to build unlocked" >&2; exit 1; }
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          echo "name=$(node -p "require('./$dir/package.json').name")" >> "$GITHUB_OUTPUT"
+          echo "version=$(node -p "require('./$dir/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Already on npm?
+        id: exists
+        env:
+          NAME: ${{ steps.pkg.outputs.name }}
+          VER: ${{ steps.pkg.outputs.version }}
+        run: |
+          if npm view "$NAME@$VER" version >/dev/null 2>&1; then
+            echo "$NAME@$VER already on npm — publish will be skipped"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
           else
-            echo "dir=packages/2s-sdk" >> $GITHUB_OUTPUT
+            echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
-      # npm trusted publishing (GitHub OIDC via id-token: write, no long-lived
-      # token) needs npm CLI >= 11.5.1; Node 22 ships npm 10. With a trusted
-      # publisher configured on npmjs.com, OIDC is used and NPM_TOKEN is ignored.
-      - run: npm install -g npm@11
-      - run: npm install --no-package-lock
-        working-directory: ${{ steps.pkg.outputs.dir }}
-      - run: npm run build
-        working-directory: ${{ steps.pkg.outputs.dir }}
-      - name: Publish to npm (idempotent)
+      # The MCP server compiles against the SDK in this same commit (as CI does),
+      # so a release that bumps both never waits on the registry. Its lockfile is
+      # generated with dependencies.@2sio/sdk=file:../2s-sdk for exactly this.
+      - name: Install + build @2sio/sdk
+        working-directory: packages/2s-sdk
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+      - name: Install + build @2sio/mcp
+        if: ${{ inputs.package == 'mcp' }}
+        working-directory: packages/2s-mcp
+        run: |
+          npm pkg set dependencies.@2sio/sdk=file:../2s-sdk
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+          # Restore the published dependency range before packing.
+          git checkout -- package.json
+          node -e "const d=require('./package.json').dependencies['@2sio/sdk']; if(!/^\^\d/.test(d)){console.error('bad @2sio/sdk range: '+d);process.exit(1)}"
+      - name: Pack
+        id: pack
         working-directory: ${{ steps.pkg.outputs.dir }}
         run: |
-          NAME=$(node -p "require('./package.json').name")
-          VER=$(node -p "require('./package.json').version")
+          mkdir -p "$RUNNER_TEMP/pkg"
+          tarball=$(npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/pkg" | tail -1)
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          tar tzf "$RUNNER_TEMP/pkg/$tarball"
+          sha256sum "$RUNNER_TEMP/pkg/$tarball"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarball
+          path: ${{ runner.temp }}/pkg/${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    if: ${{ needs.build.outputs.exists != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # npm trusted publishing (OIDC) + provenance
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+      # Trusted publishing needs npm >= 11.5.1; Node 22 ships npm 10. Pinned.
+      - run: npm install -g --ignore-scripts npm@11.21.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarball
+          path: ${{ runner.temp }}/pkg
+      - name: Publish to npm (idempotent)
+        env:
+          NAME: ${{ needs.build.outputs.name }}
+          VER: ${{ needs.build.outputs.version }}
+          TARBALL: ${{ needs.build.outputs.tarball }}
+        run: |
+          file="$RUNNER_TEMP/pkg/$TARBALL"
+          test -f "$file"
+          sha256sum "$file"
+          # The tarball must be the package/version the build job resolved.
+          got=$(tar xzOf "$file" package/package.json | node -e "const p=JSON.parse(require('fs').readFileSync(0));console.log(p.name+'@'+p.version)")
+          [ "$got" = "$NAME@$VER" ] || { echo "tarball is $got, expected $NAME@$VER" >&2; exit 1; }
           if npm view "$NAME@$VER" version >/dev/null 2>&1; then
             echo "$NAME@$VER already on npm — skipping publish"
           else
-            npm publish --access public --provenance
+            npm publish "$file" --provenance --access public --ignore-scripts
           fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      # The MCP server (server.json) must also be published to the official MCP
-      # registry on every mcp ship, or the registry listing drifts behind npm.
-      # Uses GitHub OIDC (id-token: write above) — namespace io.github.2s-io/*
-      # is authorized because this workflow runs in the 2s-io org. Idempotent:
-      # re-dispatching mcp after npm is live still syncs the registry.
+
+  # The MCP server (server.json) must also be published to the official MCP
+  # registry on every mcp ship, or the registry listing drifts behind npm.
+  # GitHub OIDC — namespace io.github.2s-io/* is authorized because this
+  # workflow runs in the 2s-io org. Idempotent: re-dispatching mcp after npm is
+  # live still syncs the registry.
+  registry:
+    needs: [build, publish]
+    if: ${{ !cancelled() && inputs.package == 'mcp' && needs.build.result == 'success' && (needs.publish.result == 'success' || needs.publish.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # mcp-publisher login github-oidc
+    env:
+      # Pinned mcp-publisher. To upgrade: pick a release from
+      # https://github.com/modelcontextprotocol/registry/releases, take the
+      # sha256 of mcp-publisher_linux_amd64.tar.gz from that release's
+      # registry_<ver>_checksums.txt (and cross-check the asset digest the
+      # GitHub API reports), and update both lines together.
+      MCP_PUBLISHER_VERSION: v1.8.9
+      MCP_PUBLISHER_SHA256: 4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch + verify mcp-publisher
+        run: |
+          mkdir -p "$RUNNER_TEMP/mcp-publisher"
+          cd "$RUNNER_TEMP/mcp-publisher"
+          curl -fsSL -o mcp-publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum -c -
+          tar xzf mcp-publisher.tar.gz mcp-publisher
+          chmod 0755 mcp-publisher
       - name: Publish to MCP registry
-        if: ${{ github.event.inputs.package == 'mcp' }}
         working-directory: packages/2s-mcp
         run: |
-          ASSET_URL=$(curl -sSL https://api.github.com/repos/modelcontextprotocol/registry/releases/latest \
-            | grep -o 'https://[^"]*_linux_amd64.tar.gz' | head -1)
-          echo "downloading mcp-publisher from $ASSET_URL"
-          curl -sSL "$ASSET_URL" | tar xz mcp-publisher
-          ./mcp-publisher login github-oidc
-          ./mcp-publisher publish
+          "$RUNNER_TEMP/mcp-publisher/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher/mcp-publisher" publish

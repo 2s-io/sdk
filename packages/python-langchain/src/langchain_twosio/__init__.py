@@ -9,4 +9,4 @@ typed call against the `2sio` SDK, which handles the x402 payment loop
 from langchain_twosio.tools import get_twosio_tools, twosio_tool, ENDPOINT_SPECS
 
 __all__ = ["get_twosio_tools", "twosio_tool", "ENDPOINT_SPECS"]
-__version__ = "0.1.0"
+__version__ = "0.1.4"

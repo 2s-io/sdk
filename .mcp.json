@@ -4,7 +4,9 @@
       "command": "npx",
       "args": ["-y", "@2sio/mcp"],
       "env": {
-        "EVM_PRIVATE_KEY": "${EVM_PRIVATE_KEY}"
+        "EVM_PRIVATE_KEY": "${EVM_PRIVATE_KEY}",
+        "TWOS_MAX_PRICE_USD": "${TWOS_MAX_PRICE_USD:-0.50}",
+        "TWOS_BUDGET_USD": "${TWOS_BUDGET_USD:-5}"
       }
     }
   }

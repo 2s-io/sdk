@@ -30,42 +30,47 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { privateKeyToAccount } from 'viem/accounts'
 import type { Hex } from 'viem'
 import { createTwoSioMcpServer } from './index.js'
+import { DEFAULT_BUDGET_USD, DEFAULT_MAX_PRICE_USD, parseCliArgs, resolveLimits } from './limits.js'
 
 const PRIVATE_KEY_RE = /^0x[0-9a-fA-F]{64}$/
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/
 
-function parseFlags(argv: string[]): {
-  signer?: string
-  solanaSigner?: string
-  maxPriceUsd?: number
-  trial?: boolean
-} {
-  const args = argv.slice(2)
-  const out: ReturnType<typeof parseFlags> = {}
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i]
-    if (a === '--signer') out.signer = args[++i]
-    else if (a === '--solana-signer') out.solanaSigner = args[++i]
-    else if (a === '--max-price') out.maxPriceUsd = Number(args[++i])
-    else if (a === '--trial') out.trial = true
-    else if (a === '--help' || a === '-h') {
-      console.error(
-        'usage: 2sio-mcp [--signer 0x<64hex>] [--solana-signer <base58>] [--max-price 0.10] [--trial]\n' +
-          '  Env: EVM_PRIVATE_KEY=0x<64hex>            (Base USDC settlement)\n' +
-          '       SOLANA_PRIVATE_KEY=<base58>          (Solana SPL-USDC settlement)\n' +
-          '       TWOS_TRIAL=1                         (free try-before-you-buy, no key)\n' +
-          '  Set a key to pay per call, or --trial / TWOS_TRIAL=1 to make free trial\n' +
-          '  calls (1 per endpoint per hour) so you can verify tools before paying.\n' +
-          '  2s.io accepts USDC on Base OR Solana via x402. No API keys.',
-      )
-      process.exit(0)
-    }
-  }
-  return out
-}
+const USAGE =
+  'usage: 2sio-mcp [--signer 0x<64hex>] [--solana-signer <base58>] [--max-price 0.50] [--budget 5] [--trial]\n' +
+  '  (--flag value and --flag=value are both accepted)\n' +
+  '  Env: EVM_PRIVATE_KEY=0x<64hex>            (Base USDC settlement)\n' +
+  '       SOLANA_PRIVATE_KEY=<base58>          (Solana SPL-USDC settlement)\n' +
+  `       TWOS_MAX_PRICE_USD=0.50              (per-call cap, default $${DEFAULT_MAX_PRICE_USD})\n` +
+  `       TWOS_BUDGET_USD=5                    (total cap for this server process, default $${DEFAULT_BUDGET_USD})\n` +
+  '       TWOS_TRIAL=1                         (free try-before-you-buy, no key)\n' +
+  '  Set a key to pay per call, or --trial / TWOS_TRIAL=1 to make free trial\n' +
+  '  calls (1 per endpoint per hour) so you can verify tools before paying.\n' +
+  '  2s.io accepts USDC on Base OR Solana via x402. No API keys.'
 
 async function main() {
-  const flags = parseFlags(process.argv)
+  const parsed = parseCliArgs(process.argv.slice(2))
+  if ('error' in parsed) {
+    console.error(`[2sio-mcp] error: ${parsed.error}\n${USAGE}`)
+    process.exit(2)
+  }
+  const flags = parsed.flags
+  if (flags.help) {
+    console.error(USAGE)
+    process.exit(0)
+  }
+  // Spend limits: flag > env > conservative default. Invalid values exit 2
+  // rather than silently running without a cap.
+  let limits: { maxPriceUsd: number; budgetUsd: number }
+  try {
+    limits = resolveLimits(flags, process.env)
+  } catch (e) {
+    console.error(`[2sio-mcp] error: ${(e as Error).message}`)
+    process.exit(2)
+  }
+  console.error(
+    `[2sio-mcp] spend limits: $${limits.maxPriceUsd} per call, $${limits.budgetUsd} per server session ` +
+      '(raise with TWOS_MAX_PRICE_USD / TWOS_BUDGET_USD).',
+  )
   let signerHex = flags.signer ?? process.env.EVM_PRIVATE_KEY
   const solanaKey = flags.solanaSigner ?? process.env.SOLANA_PRIVATE_KEY
 
@@ -106,7 +111,7 @@ async function main() {
   // x402 mode — happy path. Either or both rails can be configured.
   if (signerHex || solanaKey) {
     const opts: Parameters<typeof createTwoSioMcpServer>[0] = {
-      maxPriceUsd: flags.maxPriceUsd,
+      ...limits,
     }
     if (signerHex) {
       // Cast: when the MCP package and the SDK package each pull in their
@@ -142,7 +147,7 @@ async function main() {
       '[2sio-mcp] starting in TRIAL mode — free calls, 1 per endpoint per hour.\n' +
         '  Set EVM_PRIVATE_KEY / SOLANA_PRIVATE_KEY to pay per call for unlimited access.',
     )
-    const server = createTwoSioMcpServer({ trial: true, maxPriceUsd: flags.maxPriceUsd })
+    const server = createTwoSioMcpServer({ trial: true, ...limits })
     await server.connect(new StdioServerTransport())
     return
   }
@@ -167,7 +172,7 @@ async function main() {
   } as never
   const server = createTwoSioMcpServer({
     signer: noopSigner,
-    maxPriceUsd: flags.maxPriceUsd,
+    ...limits,
   })
   await server.connect(new StdioServerTransport())
 }

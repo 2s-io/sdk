@@ -122,6 +122,9 @@ Live catalog: <https://2s.io/api/directory> · OpenAPI 3.1: <https://2s.io/api/o
 - The SDK refuses to sign payments above `config.maxPriceUsd`. **There is no default cap** (`maxPriceUsd` defaults to `Infinity`) — set it to opt into a ceiling.
 - An optional `onPaymentRequested` hook lets you approve/deny each call. It receives the exact option that will be signed (network, payTo, amount).
 - **Payee pinning:** the SDK only ever pays the 2s.io treasury (`TWOS_TREASURY`: Base `0x2b6D…32C5`, Solana `TW6n…yWhn`, also listed at `https://2s.io/.well-known/x402`). A 402 naming any other address is refused before anything is signed, even behind a custom `baseUrl`, so a proxy, lookalike domain, or compromised server can't redirect your funds. Self-hosting a compatible server? Pass `allowedPayTo: ['0x…']`.
+- **Asset / method / window pinning (1.84.0):** the SDK only signs USDC on Base (`0x8335…2913`) or USDC on Solana (`EPjF…Dt1v`) (`TWOS_ALLOWED_ASSETS`), only EIP-3009 authorizations on EVM (a 402 asking for `extra.assetTransferMethod: "permit2"` is refused — Permit2 can move any token you've approved to it), and only authorization windows of at most 300 seconds (`maxTimeoutSeconds`). Self-hosters can pass `allowedAssets: [{ network, asset, decimals }]` alongside `allowedPayTo`.
+- `baseUrl` must be `https://` (plain `http://` only for `localhost` / `127.0.0.1` / `[::1]`), and the paid retry never follows redirects.
+- Key material (`privateKey`, `solanaPrivateKey`, `signer`, `apiKey`) is held in private fields; `client.config` only exposes non-secret settings plus `evmAddress` / `hasSolanaKey`.
 
 ```ts
 const client = new TwoS({
@@ -148,7 +151,7 @@ console.log(result.costUsd)              // 0.0048
 ## Errors
 
 - `TwoSError` — HTTP error from 2s.io (4xx/5xx after payment).
-- `PaymentRefusedError` — local refusal before signing; `code` is `PAYTO_NOT_ALLOWED` (payee isn't the 2s.io treasury), `PRICE_CEILING` (above `maxPriceUsd`) or `HOOK_DENIED` (`onPaymentRequested` returned false).
+- `PaymentRefusedError` — local refusal before signing; `code` is `PAYTO_NOT_ALLOWED` (payee isn't the 2s.io treasury), `ASSET_NOT_ALLOWED` (not USDC on Base/Solana), `TRANSFER_METHOD_NOT_ALLOWED` (Permit2 or other non-EIP-3009 method), `TIMEOUT_TOO_LONG` (authorization window over 300s), `PRICE_CEILING` (above `maxPriceUsd`) or `HOOK_DENIED` (`onPaymentRequested` returned false).
 
 ## Networks
 

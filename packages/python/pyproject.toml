@@ -1,6 +1,6 @@
 [project]
 name = "2sio"
-version = "1.83.0"
+version = "1.84.0"
 description = "Python client for 2s.io — 575+ pay-per-call tools for AI agents: ground-truth data, AI gateway, agent infra (storage, locks, queues, watchers). x402 USDC on Base/Solana, no API keys, upto usage billing, free trials."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,13 +35,20 @@ dependencies = [
     # Without [evm], `pip install 2sio` succeeds but the very first paid call
     # raises `ModuleNotFoundError: No module named 'web3'` from inside
     # x402.mechanisms.evm.signers. We're x402-only, so EVM is mandatory.
-    "x402[httpx,evm]>=2.0",
+    "x402[httpx,evm]>=2.0,<3",
+    # Security floors for packages already in the graph (no new deps):
+    # certifi — GHSA-6q48-6c7w-9gw2 (older bundles trust compromised emSign
+    # roots; payment signing runs over TLS); aiohttp / urllib3 arrive via
+    # x402[evm] -> web3.
+    "certifi>=2026.10.19",
+    "aiohttp>=3.14.4",
+    "urllib3>=2.8.0",
 ]
 
 [project.optional-dependencies]
 # Solana USDC rail: TwoS(solana_private_key=...). Pulls solana/solders via
 # the x402 SDK's svm extra. Optional so EVM-only users skip the heavy deps.
-svm = ["x402[svm]>=2.12"]
+svm = ["x402[svm]>=2.12,<3"]
 
 [project.urls]
 Homepage = "https://2s.io"

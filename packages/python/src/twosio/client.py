@@ -54,8 +54,11 @@ class PaymentRefusedError(Exception):
     """Local refusal, before anything is signed.
 
     ``code`` is ``"PAYTO_NOT_ALLOWED"`` (payee is not the 2s.io treasury /
-    ``allowed_pay_to``), ``"PRICE_CEILING"`` (above ``max_price_usd``) or
-    ``"HOOK_DENIED"`` (``on_payment_requested`` returned False).
+    ``allowed_pay_to``), ``"ASSET_NOT_ALLOWED"`` (not USDC on Base/Solana /
+    ``allowed_assets``), ``"TRANSFER_METHOD_NOT_ALLOWED"`` (EVM Permit2 or other
+    non-EIP-3009 method), ``"TIMEOUT_TOO_LONG"`` (authorization window over
+    ``MAX_PAYMENT_TIMEOUT_SECONDS``), ``"PRICE_CEILING"`` (above
+    ``max_price_usd``) or ``"HOOK_DENIED"`` (``on_payment_requested`` returned False).
     """
 
     def __init__(self, message: str, url: str, advertised_usd: float, code: Optional[str] = None):
@@ -83,13 +86,94 @@ def _field(opt: Any, *names: str) -> Any:
     return None
 
 
-def select_payment_option(accepts: list, *, evm: bool, solana: bool, allowed_pay_to: list) -> tuple:
+# The assets 2s.io charges in: USDC on Base mainnet and USDC on Solana mainnet.
+# A 402 asking for any other (network, asset) pair is refused before signing —
+# the price ceiling assumes a 6-decimal USD stablecoin, so e.g. an 8-decimal
+# BTC token would otherwise be mis-priced.
+TWOS_ALLOWED_ASSETS = (
+    {"network": "eip155:8453", "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "decimals": 6},
+    {"network": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", "asset": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "decimals": 6},
+)
+
+# Longest authorization window the client will sign. The x402 EVM scheme sets
+# validBefore = now + maxTimeoutSeconds (and falls back to 3600 when absent).
+MAX_PAYMENT_TIMEOUT_SECONDS = 300
+
+_REFUSAL_HINT = {
+    "PAYTO_NOT_ALLOWED": "not a 2s.io treasury address. If you run your own compatible server, pass allowed_pay_to=.",
+    "ASSET_NOT_ALLOWED": "asset is not USDC on Base/Solana. If you run your own compatible server, pass allowed_assets=.",
+    "TRANSFER_METHOD_NOT_ALLOWED": "only EIP-3009 transfer authorizations are signed (Permit2 is refused).",
+    "TIMEOUT_TOO_LONG": f"authorization window (maxTimeoutSeconds) must be 1-{MAX_PAYMENT_TIMEOUT_SECONDS} seconds.",
+}
+
+
+def _is_evm(network: Any) -> bool:
+    return str(network or "").startswith("eip155:")
+
+
+def _same_address(network: Any, a: str, b: str) -> bool:
+    return a.lower() == b.lower() if _is_evm(network) else a == b
+
+
+def _match_asset(opt: Any, allowed_assets: Any) -> Optional[dict]:
+    asset = _field(opt, "asset")
+    network = _field(opt, "network")
+    if not isinstance(asset, str) or not asset:
+        return None
+    for a in allowed_assets:
+        if a.get("network") == network and isinstance(a.get("asset"), str) and _same_address(network, a["asset"], asset):
+            return a
+    return None
+
+
+def check_payment_option(opt: Any, *, allowed_pay_to: list, allowed_assets: Any = None) -> Optional[str]:
+    """Why this ``accepts[]`` entry may not be signed, or ``None`` if it may.
+
+    Checks in order: payee (``PAYTO_NOT_ALLOWED``), (network, asset) pair
+    (``ASSET_NOT_ALLOWED``), EVM transfer method — EIP-3009 only, never
+    Permit2 (``TRANSFER_METHOD_NOT_ALLOWED``), and validity window
+    (``TIMEOUT_TOO_LONG``, over ``MAX_PAYMENT_TIMEOUT_SECONDS`` or missing).
+    """
+    network = _field(opt, "network")
+    pay_to = _field(opt, "pay_to", "payTo")
+    if not isinstance(pay_to, str) or not pay_to:
+        return "PAYTO_NOT_ALLOWED"
+    if not any(isinstance(x, str) and _same_address(network, x, pay_to) for x in allowed_pay_to):
+        return "PAYTO_NOT_ALLOWED"
+    if _match_asset(opt, TWOS_ALLOWED_ASSETS if allowed_assets is None else allowed_assets) is None:
+        return "ASSET_NOT_ALLOWED"
+    if _is_evm(network):
+        extra = _field(opt, "extra")
+        method = extra.get("assetTransferMethod") if isinstance(extra, dict) else None
+        if method is not None and method != "eip3009":
+            return "TRANSFER_METHOD_NOT_ALLOWED"
+    t = _field(opt, "max_timeout_seconds", "maxTimeoutSeconds")
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not (0 < t <= MAX_PAYMENT_TIMEOUT_SECONDS):
+        return "TIMEOUT_TOO_LONG"
+    return None
+
+
+def payment_amount_usd(opt: Any, allowed_assets: Any = None) -> float:
+    """An entry's atomic ``amount`` in USD using the matching asset's decimals
+    (default 6). ``nan`` for anything that isn't a plain non-negative integer."""
+    raw = _field(opt, "amount")
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit() or len(raw) > 30:
+        return float("nan")
+    match = _match_asset(opt, TWOS_ALLOWED_ASSETS if allowed_assets is None else allowed_assets)
+    decimals = int(match.get("decimals", 6)) if match else 6
+    return int(raw) / (10 ** decimals)
+
+
+def select_payment_option(
+    accepts: list, *, evm: bool, solana: bool, allowed_pay_to: list, allowed_assets: Any = None
+) -> tuple:
     """Pick the ``accepts[]`` entry this client will sign.
 
-    The first entry (server order) that it has a signer for AND that pays an
-    allowed address. Returns ``(option, None)`` or ``(None, error)`` where error
-    is ``"NO_SUPPORTED_NETWORK"`` or ``"PAYTO_NOT_ALLOWED"``. EVM addresses
-    compare case-insensitively, Solana exactly.
+    The first entry (server order) that it has a signer for AND that passes
+    ``check_payment_option`` (payee, asset, transfer method, validity window).
+    Returns ``(option, None)`` or ``(None, error)`` where error is
+    ``"NO_SUPPORTED_NETWORK"`` or the refusal code of the first signable entry.
+    EVM addresses compare case-insensitively, Solana exactly.
     """
     signable = []
     for a in accepts:
@@ -100,14 +184,52 @@ def select_payment_option(accepts: list, *, evm: bool, solana: bool, allowed_pay
             signable.append(a)
     if not signable:
         return None, "NO_SUPPORTED_NETWORK"
+    first = None
     for a in signable:
-        pay_to = _field(a, "pay_to", "payTo")
-        if not isinstance(pay_to, str) or not pay_to:
-            continue
-        is_evm = str(_field(a, "network")).startswith("eip155:")
-        if any((x.lower() == pay_to.lower()) if is_evm else (x == pay_to) for x in allowed_pay_to):
+        why = check_payment_option(a, allowed_pay_to=allowed_pay_to, allowed_assets=allowed_assets)
+        if why is None:
             return a, None
-    return None, "PAYTO_NOT_ALLOWED"
+        first = first or why
+    return None, first
+
+
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def validate_base_url(raw: str) -> str:
+    """https only (plain http just for localhost / 127.0.0.1 / [::1]); no
+    credentials, query or fragment. Returns it without a trailing slash."""
+    try:
+        u = httpx.URL(raw)
+    except Exception as e:
+        raise ValueError(f"base_url is not a valid URL: {str(raw)[:100]}") from e
+    if u.userinfo:
+        raise ValueError("base_url must not contain credentials")
+    if not (u.scheme == "https" or (u.scheme == "http" and u.host in _LOOPBACK_HOSTS)) or not u.host:
+        raise ValueError("base_url must use https:// (plain http only for localhost / 127.0.0.1 / [::1])")
+    if u.query or u.fragment:
+        raise ValueError("base_url must not contain a query string or fragment")
+    return str(raw).rstrip("/")
+
+
+class _Secret:
+    """Holds a secret string without ever printing it (repr/str/vars)."""
+
+    __slots__ = ("_v",)
+
+    def __init__(self, v: str):
+        object.__setattr__(self, "_v", v)
+
+    def get(self) -> str:
+        return self._v
+
+    def __repr__(self) -> str:
+        return "<redacted>"
+
+    __str__ = __repr__
+
+    def __reduce__(self):
+        raise TypeError("secrets are not picklable")
 
 
 @dataclass
@@ -6856,6 +6978,16 @@ class TwoS:
             treasury (``TWOS_TREASURY``); any other payee raises
             ``PaymentRefusedError`` (code ``PAYTO_NOT_ALLOWED``) before signing.
             Only override if you run your own compatible server.
+        allowed_assets: ``[{"network", "asset", "decimals"}]`` pairs this client
+            may pay in. Defaults to USDC on Base + Solana (``TWOS_ALLOWED_ASSETS``);
+            anything else raises ``PaymentRefusedError`` (``ASSET_NOT_ALLOWED``).
+            Only override alongside ``allowed_pay_to`` for your own server, and
+            list USD-pegged stablecoins only.
+
+    Regardless of configuration the client also refuses EVM Permit2 transfers
+    (``TRANSFER_METHOD_NOT_ALLOWED``) and authorization windows longer than
+    ``MAX_PAYMENT_TIMEOUT_SECONDS`` (``TIMEOUT_TOO_LONG``). ``base_url`` must be
+    https (plain http only on loopback) and paid requests never follow redirects.
     """
 
     def __init__(
@@ -6871,7 +7003,10 @@ class TwoS:
         timeout: float = 30.0,
         trial: bool = False,
         allowed_pay_to: Optional[list] = None,
+        allowed_assets: Optional[list] = None,
     ):
+        # Validate before touching any key material.
+        base_url = validate_base_url(base_url)
         if private_key is not None and signer is not None:
             raise ValueError("TwoS accepts private_key= OR signer=, not both.")
         if private_key is not None:
@@ -6892,12 +7027,14 @@ class TwoS:
             )
         self.trial = trial
         self.signer = signer
-        self._solana_private_key = solana_private_key
-        self.api_key = api_key
-        self.base_url = base_url.rstrip("/")
+        # Key strings are wrapped so repr()/vars()/logging never print them.
+        self._solana_private_key = _Secret(solana_private_key) if solana_private_key is not None else None
+        self._api_key = _Secret(api_key) if api_key else None
+        self.base_url = base_url
         self.max_price_usd = max_price_usd
         self.on_payment_requested = on_payment_requested
         self.allowed_pay_to = list(allowed_pay_to) if allowed_pay_to is not None else [TWOS_TREASURY["evm"], TWOS_TREASURY["solana"]]
+        self.allowed_assets = [dict(a) for a in allowed_assets] if allowed_assets is not None else [dict(a) for a in TWOS_ALLOWED_ASSETS]
         self._http: Optional[httpx.Client] = None
         self._timeout = timeout
         self._x402_client = None  # lazy
@@ -7016,9 +7153,23 @@ class TwoS:
         self.predict = _Predict(self)
         self.sports = _Sports(self)
 
+    @property
+    def api_key(self) -> Optional[str]:
+        return self._api_key.get() if self._api_key is not None else None
+
+    def __repr__(self) -> str:
+        addr = getattr(self.signer, "address", None)
+        return (
+            f"TwoS(base_url={self.base_url!r}, evm_address={addr!r}, "
+            f"solana={'yes' if self._solana_private_key is not None else 'no'}, trial={self.trial!r})"
+        )
+
     def _client(self) -> httpx.Client:
         if self._http is None:
-            self._http = httpx.Client(timeout=self._timeout)
+            # Never follow redirects: a redirect must not carry a signed
+            # payment header (or bearer) to another host. httpx's default is
+            # already False; it's explicit here and on every request below.
+            self._http = httpx.Client(timeout=self._timeout, follow_redirects=False)
         return self._http
 
     def _get_x402_client(self):
@@ -7045,7 +7196,7 @@ class TwoS:
                 raise ImportError(
                     "TwoS(solana_private_key=...) requires the Solana extras. Install: pip install '2sio[svm]'"
                 ) from e
-            keypair = Keypair.from_base58_string(self._solana_private_key)
+            keypair = Keypair.from_base58_string(self._solana_private_key.get())
             register_exact_svm_client(c, KeypairSigner(keypair))
         self._x402_client = c
         return c
@@ -7060,20 +7211,24 @@ class TwoS:
         body: Optional[dict] = None,
     ) -> CallResult:
         """Low-level call. Endpoint methods use this internally."""
+        # path is appended to base_url, so it must be a plain absolute path:
+        # '//host', '@host' or 'https://...' would retarget the request.
+        if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or "\\" in path or "@" in path.split("?", 1)[0]:
+            raise ValueError(f"request path must start with a single '/': {str(path)[:100]}")
         url = self.base_url + path
         params = {k: v for k, v in (query or {}).items() if v is not None}
         headers: dict[str, str] = {}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self._api_key is not None:
+            headers["Authorization"] = f"Bearer {self._api_key.get()}"
         # Try-before-you-buy: free trial call (1/endpoint/hour/client), no payment.
         if self.trial:
             headers["X-2s-Trial"] = "1"
 
         http = self._client()
         if body is not None:
-            res = http.request(method, url, params=params, json=body, headers=headers)
+            res = http.request(method, url, params=params, json=body, headers=headers, follow_redirects=False)
         else:
-            res = http.request(method, url, params=params, headers=headers)
+            res = http.request(method, url, params=params, headers=headers, follow_redirects=False)
 
         if res.status_code != 402:
             return self._parse(res, endpoint, url)
@@ -7111,27 +7266,36 @@ class TwoS:
             raise TwoSError("402 missing accepts[]", 402, "BAD_402", url)
         # Pick the exact entry we will sign, so every check below (payee pin,
         # price ceiling, hook) applies to what actually gets signed.
+        evm_ok = self.signer is not None
+        sol_ok = self._solana_private_key is not None
         accepts, err = select_payment_option(
             list(required.accepts),
-            evm=self.signer is not None,
-            solana=self._solana_private_key is not None,
+            evm=evm_ok,
+            solana=sol_ok,
             allowed_pay_to=self.allowed_pay_to,
+            allowed_assets=self.allowed_assets,
         )
-        if err == "PAYTO_NOT_ALLOWED":
-            bad = next((a for a in required.accepts if _field(a, "scheme") == "exact"), required.accepts[0])
-            bad_amount = int(_field(bad, "amount") or 0) / 1_000_000
-            raise PaymentRefusedError(
-                f"refusing to pay {str(_field(bad, 'pay_to', 'payTo'))[:80]} on {_field(bad, 'network')} — "
-                "not a 2s.io treasury address. If you run your own compatible server, pass allowed_pay_to=.",
-                url, bad_amount, "PAYTO_NOT_ALLOWED",
-            )
-        if err is not None:
+        if err == "NO_SUPPORTED_NETWORK":
             raise TwoSError(
                 "402 offers no payment option this client can sign (configure private_key= or solana_private_key=).",
                 402, "NO_SUPPORTED_NETWORK", url,
             )
-        amount_usd = int(accepts.amount) / 1_000_000
-        if amount_usd < 0 or amount_usd > self.max_price_usd:
+        if err is not None:
+            # Report the first entry we could have signed (the one refused).
+            bad = next(
+                (a for a in required.accepts
+                 if _field(a, "scheme") == "exact"
+                 and ((evm_ok and _is_evm(_field(a, "network")))
+                      or (sol_ok and str(_field(a, "network") or "").startswith("solana:")))),
+                required.accepts[0],
+            )
+            raise PaymentRefusedError(
+                f"refusing to pay {str(_field(bad, 'pay_to', 'payTo'))[:80]} in {str(_field(bad, 'asset'))[:80]} "
+                f"on {str(_field(bad, 'network'))[:60]} — {_REFUSAL_HINT.get(err, err)}",
+                url, payment_amount_usd(bad, self.allowed_assets), err,
+            )
+        amount_usd = payment_amount_usd(accepts, self.allowed_assets)
+        if not (amount_usd >= 0) or amount_usd > self.max_price_usd:
             raise PaymentRefusedError(
                 f"price ${amount_usd} > max_price_usd ${self.max_price_usd}",
                 url, amount_usd, "PRICE_CEILING",
@@ -7154,9 +7318,14 @@ class TwoS:
         merged = {**headers, **sig_headers}
 
         if body is not None:
-            res2 = http.request(method, url, params=params, json=body, headers=merged)
+            res2 = http.request(method, url, params=params, json=body, headers=merged, follow_redirects=False)
         else:
-            res2 = http.request(method, url, params=params, headers=merged)
+            res2 = http.request(method, url, params=params, headers=merged, follow_redirects=False)
+        if res2.is_redirect:
+            raise TwoSError(
+                f"paid request was redirected (HTTP {res2.status_code}); redirects are refused on paid calls",
+                res2.status_code, "PAID_REQUEST_REDIRECTED", url,
+            )
         return self._parse(res2, endpoint, url)
 
     def _parse(self, res: httpx.Response, endpoint: str, url: str) -> CallResult:

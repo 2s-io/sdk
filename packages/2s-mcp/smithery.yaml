@@ -30,8 +30,28 @@ startCommand:
         minLength: 66
         maxLength: 66
         pattern: "^0x[0-9a-fA-F]{64}$"
+      TWOS_MAX_PRICE_USD:
+        type: string
+        title: "Per-call cap (USD)"
+        description: >-
+          Calls advertising a higher price are refused before signing.
+          Plain number, e.g. 0.50. Default 0.50.
+        default: "0.50"
+        pattern: "^(\\d{1,7}(\\.\\d{0,6})?|\\.\\d{1,6})$"
+      TWOS_BUDGET_USD:
+        type: string
+        title: "Session budget (USD)"
+        description: >-
+          Total this server process may spend before refusing further paid
+          calls (resets on restart). Plain number, e.g. 5. Default 5.
+        default: "5"
+        pattern: "^(\\d{1,7}(\\.\\d{0,6})?|\\.\\d{1,6})$"
   commandFunction: |-
     (config) => ({
       command: "2sio-mcp",
-      env: { EVM_PRIVATE_KEY: config.EVM_PRIVATE_KEY }
+      env: {
+        EVM_PRIVATE_KEY: config.EVM_PRIVATE_KEY,
+        TWOS_MAX_PRICE_USD: config.TWOS_MAX_PRICE_USD ?? "0.50",
+        TWOS_BUDGET_USD: config.TWOS_BUDGET_USD ?? "5"
+      }
     })

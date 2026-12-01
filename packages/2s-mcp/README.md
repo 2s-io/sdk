@@ -64,7 +64,9 @@ Add to `claude_desktop_config.json` (macOS: `~/Library/Application Support/Claud
       "command": "npx",
       "args": ["-y", "@2sio/mcp"],
       "env": {
-        "EVM_PRIVATE_KEY": "0x...your_funded_base_mainnet_key..."
+        "EVM_PRIVATE_KEY": "0x...your_funded_base_mainnet_key...",
+        "TWOS_MAX_PRICE_USD": "0.50",
+        "TWOS_BUDGET_USD": "5"
       }
     }
   }
@@ -81,16 +83,26 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 
 const server = createTwoSioMcpServer({
   privateKey: process.env.EVM_PRIVATE_KEY as `0x${string}`,
-  maxPriceUsd: 0.05,
+  maxPriceUsd: 0.05, // per call; default 0.50
+  budgetUsd: 2,      // per server instance; default 5
 })
 await server.connect(new StdioServerTransport())
 ```
 
 ## Safety
 
-- There is **no default price cap** (`maxPriceUsd` defaults to `Infinity`) — set `--max-price` (or the `maxPriceUsd` option) to opt into a ceiling above which the server refuses to sign.
-- All payments use EIP-3009 single-use authorizations with a 60-second deadline. No spending allowances are issued; even if the key is compromised at rest, the attacker can only spend what's in the wallet at the moment of signing — and only at advertised prices.
-- The key is read from env / argv into memory only; it never appears in any outgoing 2s.io request.
+- **Spend limits are on by default (changed in 1.84.0).** The server refuses to sign any single call above **$0.50** and stops paying once it has approved **$5** in total since it started. Raise them with env vars (or flags):
+
+  | Env | Flag | Default | Meaning |
+  | --- | --- | --- | --- |
+  | `TWOS_MAX_PRICE_USD` | `--max-price 0.50` / `--max-price=0.50` | `0.50` | per-call ceiling |
+  | `TWOS_BUDGET_USD` | `--budget 5` / `--budget=5` | `5` | cumulative cap for this server process (resets on restart) |
+
+  Values must be plain numbers like `0.05` — `$0.05`, `1e3` or an unknown flag make the server exit with status 2 instead of running uncapped. Before 1.84.0 there was no default cap and `--max-price=0.05` / `--max-price $0.05` were silently ignored.
+- Payments are signed only to the 2s.io treasury, only in USDC on Base or Solana, and only as EIP-3009 `transferWithAuthorization` (Base) or a single SPL transfer (Solana). Requests for Permit2 or any other token are refused, so no token allowance is ever granted.
+- Each Base authorization is single-use, for the exact advertised amount, and valid for the window the server advertises (`maxTimeoutSeconds`, typically 60s) — the SDK refuses windows over 300 seconds. Anyone holding your key can of course spend whatever the wallet holds, so fund it with only what you're willing to spend.
+- Tool results are prefixed with a label marking them as untrusted data: much of what 2s returns (web pages, filings, search hits) is third-party content and may contain text that looks like instructions.
+- The key is read from env / argv into memory only; it never appears in any outgoing 2s.io request. Prefer `EVM_PRIVATE_KEY` over `--signer` (argv is visible in process listings).
 
 ## Tools exposed
 

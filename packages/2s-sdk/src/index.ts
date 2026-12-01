@@ -90,6 +90,16 @@ export interface TwoSConfig {
    */
   allowedPayTo?: readonly string[]
   /**
+   * `(network, asset)` pairs this client will sign for. Defaults to USDC on
+   * Base and USDC on Solana (`TWOS_ALLOWED_ASSETS`). A 402 asking for any other
+   * token is refused with code `ASSET_NOT_ALLOWED` — the price ceiling assumes
+   * a USD stablecoin, so an unexpected asset (e.g. an 8-decimal BTC token)
+   * would otherwise be mis-priced. Only override this alongside `allowedPayTo`
+   * when you run your own compatible server; list USD-pegged stablecoins only
+   * and set `decimals` if it isn't 6. EVM assets compare case-insensitively.
+   */
+  allowedAssets?: readonly AllowedAsset[]
+  /**
    * Optional hook fired before payment is signed, with the exact
    * requirement that will be signed. Return `false` to abort.
    */
@@ -118,7 +128,13 @@ export interface CallResult<T> {
   costUsd: number
 }
 
-export type PaymentRefusedCode = 'PAYTO_NOT_ALLOWED' | 'PRICE_CEILING' | 'HOOK_DENIED'
+export type PaymentRefusedCode =
+  | 'PAYTO_NOT_ALLOWED'
+  | 'ASSET_NOT_ALLOWED'
+  | 'TRANSFER_METHOD_NOT_ALLOWED'
+  | 'TIMEOUT_TOO_LONG'
+  | 'PRICE_CEILING'
+  | 'HOOK_DENIED'
 
 export class PaymentRefusedError extends Error {
   constructor(
@@ -144,39 +160,153 @@ export const TWOS_TREASURY = {
   solana: 'TW6ntaGzvj63ZgPjszd4FCGmVTGfzv1MAYZbjYcyWhn',
 } as const
 
+/** A `(network, asset)` pair the client may sign a payment in. */
+export interface AllowedAsset {
+  /** CAIP-2 network id, e.g. `eip155:8453`. */
+  network: string
+  /** Token contract (EVM) or mint (Solana). */
+  asset: string
+  /** Token decimals used to convert `amount` to USD. Default 6. */
+  decimals?: number
+}
+
+/**
+ * The assets 2s.io charges in: USDC on Base mainnet and USDC on Solana
+ * mainnet. Anything else is refused before signing.
+ */
+export const TWOS_ALLOWED_ASSETS: readonly AllowedAsset[] = Object.freeze([
+  Object.freeze({ network: 'eip155:8453', asset: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', decimals: 6 }),
+  Object.freeze({ network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', asset: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v', decimals: 6 }),
+])
+
+/**
+ * Longest authorization window the client will sign. The x402 EVM scheme
+ * sets `validBefore = now + maxTimeoutSeconds`, so a server could otherwise
+ * ask for a signature that stays redeemable for days.
+ */
+export const MAX_PAYMENT_TIMEOUT_SECONDS = 300
+
 /** Minimal shape of an x402 v2 `accepts[]` entry. */
 export interface PaymentOption {
   scheme: string
   network: string
   amount: string
   payTo: string
+  asset?: string
+  maxTimeoutSeconds?: number
+  extra?: Record<string, unknown>
   [k: string]: unknown
+}
+
+/** Reasons `checkPaymentOption` can refuse an `accepts[]` entry. */
+export type PaymentOptionRefusal = Exclude<PaymentRefusedCode, 'PRICE_CEILING' | 'HOOK_DENIED'>
+
+const isEvm = (network: string) => network.startsWith('eip155:')
+
+function sameAddress(network: string, a: string, b: string): boolean {
+  return isEvm(network) ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
 function payToAllowed(option: PaymentOption, allowed: readonly string[]): boolean {
   if (typeof option.payTo !== 'string' || option.payTo.length === 0) return false
-  const evm = option.network.startsWith('eip155:')
-  return allowed.some((a) => (evm ? a.toLowerCase() === option.payTo.toLowerCase() : a === option.payTo))
+  return allowed.some((a) => sameAddress(option.network, a, option.payTo))
+}
+
+function matchAsset(option: PaymentOption, allowed: readonly AllowedAsset[]): AllowedAsset | undefined {
+  const asset = option.asset
+  if (typeof asset !== 'string' || asset.length === 0) return undefined
+  return allowed.find((a) => a.network === option.network && sameAddress(option.network, a.asset, asset))
+}
+
+/**
+ * Pure: why this entry may not be signed, or null if it may. Checks run in a
+ * fixed order: payee, asset, transfer method, validity window.
+ */
+export function checkPaymentOption(
+  option: PaymentOption,
+  opts: { allowedPayTo: readonly string[]; allowedAssets?: readonly AllowedAsset[] },
+): PaymentOptionRefusal | null {
+  if (!payToAllowed(option, opts.allowedPayTo)) return 'PAYTO_NOT_ALLOWED'
+  if (!matchAsset(option, opts.allowedAssets ?? TWOS_ALLOWED_ASSETS)) return 'ASSET_NOT_ALLOWED'
+  if (isEvm(option.network)) {
+    // @x402/evm signs a Permit2 transfer when extra.assetTransferMethod is
+    // 'permit2', which can move any token already approved to Permit2. Only
+    // EIP-3009 (USDC's native transfer authorization) is accepted.
+    const extra = option.extra
+    const method = extra && typeof extra === 'object' ? extra.assetTransferMethod : undefined
+    if (method !== undefined && method !== 'eip3009') return 'TRANSFER_METHOD_NOT_ALLOWED'
+  }
+  const t = option.maxTimeoutSeconds
+  if (typeof t !== 'number' || !Number.isFinite(t) || t <= 0 || t > MAX_PAYMENT_TIMEOUT_SECONDS) return 'TIMEOUT_TOO_LONG'
+  return null
+}
+
+/**
+ * Pure: an entry's atomic `amount` in USD, using the decimals of the matching
+ * allowed asset (default 6). NaN for anything that isn't a plain non-negative
+ * integer string.
+ */
+export function paymentAmountUsd(
+  option: PaymentOption,
+  allowedAssets: readonly AllowedAsset[] = TWOS_ALLOWED_ASSETS,
+): number {
+  if (typeof option.amount !== 'string' || !/^[0-9]{1,30}$/.test(option.amount)) return NaN
+  const decimals = matchAsset(option, allowedAssets)?.decimals ?? 6
+  return Number(option.amount) / 10 ** decimals
 }
 
 /**
  * Pure: choose the `accepts[]` entry this client will sign — the first one
- * (server order) that it has a signer for AND that pays an allowed address.
- * Returns why nothing qualified otherwise. Exported for tests/advanced use.
+ * (server order) that it has a signer for AND that passes `checkPaymentOption`
+ * (payee, asset, transfer method, validity window). Otherwise returns the
+ * reason the first signable entry was refused. Exported for tests/advanced use.
  */
 export function selectPaymentOption(
   accepts: readonly PaymentOption[],
-  opts: { evm: boolean; solana: boolean; allowedPayTo: readonly string[] },
-): { option: PaymentOption } | { error: 'NO_SUPPORTED_NETWORK' | 'PAYTO_NOT_ALLOWED'; rejected?: PaymentOption } {
+  opts: { evm: boolean; solana: boolean; allowedPayTo: readonly string[]; allowedAssets?: readonly AllowedAsset[] },
+): { option: PaymentOption } | { error: 'NO_SUPPORTED_NETWORK' | PaymentOptionRefusal; rejected?: PaymentOption } {
   const signable = accepts.filter(
     (a) =>
       a?.scheme === 'exact' &&
       typeof a.network === 'string' &&
-      ((opts.evm && a.network.startsWith('eip155:')) || (opts.solana && a.network.startsWith('solana:'))),
+      ((opts.evm && isEvm(a.network)) || (opts.solana && a.network.startsWith('solana:'))),
   )
   if (signable.length === 0) return { error: 'NO_SUPPORTED_NETWORK' }
-  const option = signable.find((a) => payToAllowed(a, opts.allowedPayTo))
-  return option ? { option } : { error: 'PAYTO_NOT_ALLOWED', rejected: signable[0] }
+  let first: PaymentOptionRefusal | null = null
+  for (const a of signable) {
+    const why = checkPaymentOption(a, opts)
+    if (why === null) return { option: a }
+    first ??= why
+  }
+  return { error: first ?? 'PAYTO_NOT_ALLOWED', rejected: signable[0] }
+}
+
+const REFUSAL_HINT: Record<PaymentOptionRefusal, string> = {
+  PAYTO_NOT_ALLOWED: 'not a 2s.io treasury address. If you run your own compatible server, pass allowedPayTo.',
+  ASSET_NOT_ALLOWED: 'asset is not USDC on Base/Solana. If you run your own compatible server, pass allowedAssets.',
+  TRANSFER_METHOD_NOT_ALLOWED: 'only EIP-3009 transfer authorizations are signed (Permit2 is refused).',
+  TIMEOUT_TOO_LONG: `authorization window (maxTimeoutSeconds) must be 1-${MAX_PAYMENT_TIMEOUT_SECONDS} seconds.`,
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+/**
+ * Pure: validate a base URL — https only, except plain http on loopback for
+ * local development. Returns it without a trailing slash, or throws.
+ */
+export function validateBaseUrl(raw: string): string {
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    throw new Error(`@2sio/sdk: baseUrl is not a valid URL: ${String(raw).slice(0, 100)}`)
+  }
+  if (u.username || u.password) throw new Error('@2sio/sdk: baseUrl must not contain credentials')
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname))) {
+    throw new Error('@2sio/sdk: baseUrl must use https:// (plain http only for localhost / 127.0.0.1 / [::1])')
+  }
+  if (u.search || u.hash) throw new Error('@2sio/sdk: baseUrl must not contain a query string or fragment')
+  return u.toString().replace(/\/+$/, '')
 }
 
 export class TwoSError extends Error {
@@ -200,9 +330,27 @@ const DEFAULT_MAX_PRICE = Infinity
  * Main client. Construct once, reuse across calls. Endpoint methods are
  * namespaced (`client.patents.search`, `client.ai.summarize`, etc.).
  */
+/**
+ * The config as exposed on `client.config`: everything except key material.
+ * `privateKey`, `solanaPrivateKey`, `signer` and `apiKey` live in private
+ * class fields so `console.log(client)` / `util.inspect` can't print them.
+ */
+export type PublicTwoSConfig = Readonly<Omit<TwoSConfig, 'privateKey' | 'solanaPrivateKey' | 'signer' | 'apiKey'>> & {
+  /** Address of the configured EVM signer, if any. */
+  readonly evmAddress?: `0x${string}`
+  /** True when a Solana key was configured. */
+  readonly hasSolanaKey: boolean
+}
+
 export class TwoS {
-  /** Resolved runtime config (signer is built from privateKey if needed). */
-  public readonly config: TwoSConfig & { signer?: LocalAccount }
+  /** Resolved runtime config, with all key material stripped. */
+  public readonly config: PublicTwoSConfig
+  #signer: LocalAccount | undefined
+  #solanaSecret: Uint8Array | undefined
+  #apiKey: string | undefined
+  #baseUrl: string
+  /** Cached x402 HTTP client (lazy — only built when the first x402 call lands). */
+  #x402: x402HTTPClient | null = null
   /** All endpoint methods, namespaced by group. */
   public readonly endpoints: Endpoints
 
@@ -340,9 +488,22 @@ export class TwoS {
     if (config.solanaPrivateKey !== undefined) {
       solanaSecretBytes = normalizeSolanaSecret(config.solanaPrivateKey)
     }
-    this.config = { ...config, signer }
-    this._solanaSecretBytes = solanaSecretBytes
-    if (!signer && !solanaSecretBytes && !config.apiKey && !config.trial) {
+    // Validate before storing anything so a bad URL never gets a signer.
+    this.#baseUrl = validateBaseUrl(config.baseUrl ?? DEFAULT_BASE)
+    // Copy the secrets into private fields and drop them from the public
+    // config. Copy the Solana bytes so the caller's buffer isn't aliased.
+    const { privateKey: _pk, solanaPrivateKey: _sk, signer: _s, apiKey, ...rest } = config
+    this.#signer = signer
+    this.#solanaSecret = solanaSecretBytes ? new Uint8Array(solanaSecretBytes) : undefined
+    this.#apiKey = apiKey
+    this.config = Object.freeze({
+      ...rest,
+      allowedPayTo: rest.allowedPayTo ? Object.freeze([...rest.allowedPayTo]) : undefined,
+      allowedAssets: rest.allowedAssets ? Object.freeze(rest.allowedAssets.map((a) => Object.freeze({ ...a }))) : undefined,
+      evmAddress: signer?.address,
+      hasSolanaKey: Boolean(solanaSecretBytes),
+    })
+    if (!signer && !solanaSecretBytes && !apiKey && !config.trial) {
       throw new Error(
         "@2sio/sdk: TwoS requires `privateKey: '0x...'` (recommended), `solanaPrivateKey`, a pre-built `signer`, or `trial: true` for free try-before-you-buy calls.",
       )
@@ -465,17 +626,12 @@ export class TwoS {
 
   /** Base URL with no trailing slash. */
   get baseUrl(): string {
-    return (this.config.baseUrl ?? DEFAULT_BASE).replace(/\/$/, '')
+    return this.#baseUrl
   }
 
-  /** Cached x402 HTTP client (lazy — only built when first x402 call lands). */
-  private _x402: x402HTTPClient | null = null
-  /** Solana secret bytes (normalized 64 bytes) — set in constructor, used to lazy-build the signer. */
-  private _solanaSecretBytes: Uint8Array | undefined
-
-  private async getX402Client(): Promise<x402HTTPClient> {
-    if (this._x402) return this._x402
-    if (!this.config.signer && !this._solanaSecretBytes) {
+  async #getX402Client(): Promise<x402HTTPClient> {
+    if (this.#x402) return this.#x402
+    if (!this.#signer && !this.#solanaSecret) {
       throw new Error(
         '@2sio/sdk: x402 call attempted but no signer was configured (EVM `signer`/`privateKey` or `solanaPrivateKey`).',
       )
@@ -484,19 +640,19 @@ export class TwoS {
     // Register EVM scheme when we have a viem account. The HTTPClient
     // walks `accepts[]` from the server and picks the first entry it
     // can satisfy — so registering both schemes is safe.
-    if (this.config.signer) {
-      registerExactEvmScheme(c, { signer: this.config.signer })
+    if (this.#signer) {
+      registerExactEvmScheme(c, { signer: this.#signer })
     }
-    if (this._solanaSecretBytes) {
+    if (this.#solanaSecret) {
       // Lazy-load the Solana SDK (~600KB of @solana/kit) ONLY when a
       // caller actually configured a Solana key. EVM-only consumers
       // never pay this cost.
       const registrar = await loadSvmRegistrar()
-      const svmSigner = await registrar.buildSigner(this._solanaSecretBytes)
+      const svmSigner = await registrar.buildSigner(this.#solanaSecret)
       registrar.registerScheme(c, svmSigner)
     }
-    this._x402 = new x402HTTPClient(c)
-    return this._x402
+    this.#x402 = new x402HTTPClient(c)
+    return this.#x402
   }
 
   /**
@@ -517,8 +673,8 @@ export class TwoS {
       headers['Content-Type'] = 'application/json'
       init.body = JSON.stringify(input.body)
     }
-    if (this.config.apiKey) {
-      headers.Authorization = `Bearer ${this.config.apiKey}`
+    if (this.#apiKey) {
+      headers.Authorization = `Bearer ${this.#apiKey}`
     }
     // Try-before-you-buy: ask the server for a free trial call. The server
     // runs the real handler (rate-limited to 1/endpoint/hour/client) and never
@@ -547,7 +703,7 @@ export class TwoS {
     }
 
     // 402 path: parse PaymentRequired, check ceiling, sign, retry.
-    const http = await this.getX402Client()
+    const http = await this.#getX402Client()
     const body = await res.json().catch(() => ({}))
     const required = http.getPaymentRequiredResponse(
       (n) => res.headers.get(n),
@@ -557,21 +713,24 @@ export class TwoS {
       throw new TwoSError('402 missing accepts[]', 402, 'BAD_402', url)
     }
     // Pick the exact entry we will sign, so every check below (payee pin,
-    // price ceiling, hook) applies to what actually gets signed.
+    // asset, transfer method, validity window, price ceiling, hook) applies
+    // to what actually gets signed.
+    const allowedAssets = this.config.allowedAssets ?? TWOS_ALLOWED_ASSETS
     const picked = selectPaymentOption(required.accepts as unknown as PaymentOption[], {
-      evm: Boolean(this.config.signer),
-      solana: Boolean(this._solanaSecretBytes),
+      evm: Boolean(this.#signer),
+      solana: Boolean(this.#solanaSecret),
       allowedPayTo: this.config.allowedPayTo ?? [TWOS_TREASURY.evm, TWOS_TREASURY.solana],
+      allowedAssets,
     })
     if ('error' in picked) {
-      if (picked.error === 'PAYTO_NOT_ALLOWED') {
+      if (picked.error !== 'NO_SUPPORTED_NETWORK') {
         const r = picked.rejected!
         throw new PaymentRefusedError(
-          `@2sio/sdk: refusing to pay ${String(r.payTo).slice(0, 80)} on ${r.network} — not a 2s.io treasury address. ` +
-            'If you run your own compatible server, pass allowedPayTo.',
+          `@2sio/sdk: refusing to pay ${String(r.payTo).slice(0, 80)} in ${String(r.asset ?? '?').slice(0, 80)} on ` +
+            `${String(r.network).slice(0, 60)} — ${REFUSAL_HINT[picked.error]}`,
           url,
-          Number(r.amount) / 1_000_000,
-          'PAYTO_NOT_ALLOWED',
+          paymentAmountUsd(r, allowedAssets),
+          picked.error,
         )
       }
       throw new TwoSError(
@@ -582,7 +741,7 @@ export class TwoS {
       )
     }
     const requirement = picked.option
-    const amountUsd = Number(requirement.amount) / 1_000_000
+    const amountUsd = paymentAmountUsd(requirement, allowedAssets)
     const maxPrice = this.config.maxPriceUsd ?? DEFAULT_MAX_PRICE
     if (!Number.isFinite(amountUsd) || amountUsd < 0 || (Number.isFinite(maxPrice) && amountUsd > maxPrice)) {
       throw new PaymentRefusedError(
@@ -615,11 +774,22 @@ export class TwoS {
       accepts: [requirement as unknown as (typeof required.accepts)[number]],
     })
     const sigHeaders = http.encodePaymentSignatureHeader(payload)
-    res = await fetch(url, {
-      method: input.method,
-      headers: { ...headers, ...sigHeaders },
-      body: init.body,
-    })
+    // Never let a redirect carry the signed payment header somewhere else.
+    try {
+      res = await fetch(url, {
+        method: input.method,
+        headers: { ...headers, ...sigHeaders },
+        body: init.body,
+        redirect: 'error',
+      })
+    } catch (e) {
+      throw new TwoSError(
+        `paid request failed (redirects are refused on paid calls): ${e instanceof Error ? e.message : String(e)}`,
+        0,
+        'PAID_REQUEST_FAILED',
+        url,
+      )
+    }
     return this.parseResponse<T>(res, input.endpoint, url)
   }
 
@@ -627,7 +797,16 @@ export class TwoS {
     path: string,
     query?: Record<string, string | number | boolean | undefined | null>,
   ): string {
+    // `path` is relative to baseUrl; refuse anything that would resolve to
+    // another origin (`//host/...`, `\\host`, absolute URLs).
+    if (typeof path !== 'string' || /^[\\/]{2}|^[a-z][a-z0-9+.-]*:/i.test(path.replace(/^\s+/, ''))) {
+      throw new Error(`@2sio/sdk: request path must be relative to baseUrl, got ${String(path).slice(0, 100)}`)
+    }
+    const base = new URL(this.baseUrl)
     const u = new URL(path.startsWith('/') ? path : `/${path}`, this.baseUrl)
+    if (u.origin !== base.origin) {
+      throw new Error(`@2sio/sdk: request path resolves outside baseUrl: ${String(path).slice(0, 100)}`)
+    }
     if (query) {
       for (const [k, v] of Object.entries(query)) {
         if (v === undefined || v === null) continue
