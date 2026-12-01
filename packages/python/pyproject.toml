@@ -5,7 +5,7 @@ description = "Python client for 2s.io — 575+ pay-per-call tools for AI agents
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "Josh Alley", email = "josh@alley.io" }]
+authors = [{ name = "Josh Alley", email = "alley@2s.io" }]
 keywords = [
     "x402",
     "ai-agents",
