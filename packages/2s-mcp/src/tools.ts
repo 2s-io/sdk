@@ -6083,6 +6083,54 @@ export function buildToolList(c: TwoS): ToolDef[] {
       }, ['model', 'prompt']),
       invoke: (a) => c.ai.image(a as never),
     },
+    {
+      name: 'chinese.workday',
+      description: 'Is a date a working day in mainland China (节假日 / 调休 / 补班 / 工作日查询)? Answers from the official State Council schedule (国务院节假日安排), so multi-day closures (春节, 国庆节) and make-up weekend workdays are right. Query: date (YYYY-MM-DD, default today in Asia/Shanghai), days (1-31 consecutive dates). Per date: isWorkday, kind (workday | weekend | holiday | makeup-workday), holidayName {zh, en}, nextWorkday, nextHoliday. Covers 2007 to the latest published year; later dates return 400, not a guess. Mainland only; stock exchanges stay closed on make-up days.',
+      inputSchema: s('Chinese workday', {
+        date: { type: 'string', description: 'YYYY-MM-DD. Default: today in Asia/Shanghai.' },
+        days: { type: 'integer', description: 'Consecutive dates to return from date. Default 1.' },
+      }),
+      invoke: (a) => c.chinese.workday(a as never),
+    },
+    {
+      name: 'chinese.id-card',
+      description: 'Check a mainland China resident ID number (居民身份证号校验, 18位): length and characters, ISO 7064 MOD 11-2 check digit, real birth date, province prefix. Decodes birth date, age, gender and province (zh + en); legacy 15-digit numbers are flagged and converted to 18. A format and checksum check ONLY — NOT identity verification (非实名认证): a passing number may never have been issued. Sent in the POST body, not stored or logged, returned masked (first 6 + **** + last 4). Body: { id, includeConverted? }.',
+      inputSchema: s('Chinese ID card check', {
+        id: { type: 'string', description: '18 characters (last may be X), or a legacy 15-digit number.' },
+        includeConverted: { type: 'boolean', description: '15-digit input: return the converted 18-digit number unmasked. Default false.' },
+      }, ['id']),
+      invoke: (a) => c.chinese.idCard(a as never),
+    },
+    {
+      name: 'chinese.uscc',
+      description: 'Validate and decode a China Unified Social Credit Code (统一社会信用代码校验, GB 32100-2015), the 18-character company ID on business licences (营业执照 / 纳税人识别号). Checks the alphabet (no I O S V Z) and the MOD 31-3 check character; decodes registration authority (登记管理部门), entity type (机构类别: 企业, 个体工商户 …), province (zh + en) and the embedded organization code (组织机构代码, GB 11714 check). Format and checksum only — it does not confirm the code was issued or that the company exists.',
+      inputSchema: s('Chinese USCC check', {
+        code: { type: 'string', description: '18-character code; spaces, hyphens and lowercase accepted.' },
+      }, ['code']),
+      invoke: (a) => c.chinese.uscc(a as never),
+    },
+    {
+      name: 'chinese.lunar',
+      description: 'Convert between Gregorian and Chinese lunar dates (农历 / 阴历转换), both ways. Pass date (YYYY-MM-DD), or lunarYear + lunarMonth + lunarDay (+ leap=true for a 闰月); no parameters = today in Asia/Shanghai. Returns lunar year/month/day, leap flag, Chinese names (正月初一), 干支 year (丙午), 生肖 zodiac (zh + en), festival (春节, 元宵节, 端午节, 七夕, 中秋节, 重阳节, 除夕 …) and solar term (节气). From the published almanac table for 1901-02-19 to 2100-12-31, so Lunar New Year and leap months fall on the right day.',
+      inputSchema: s('Chinese lunar calendar', {
+        date: { type: 'string', description: 'Gregorian date YYYY-MM-DD → lunar.' },
+        lunarYear: { type: 'integer', description: 'Lunar year (Gregorian year of its 正月初一) → Gregorian, with lunarMonth + lunarDay.' },
+        lunarMonth: { type: 'integer', description: 'Lunar month 1-12.' },
+        lunarDay: { type: 'integer', description: 'Lunar day 1-30.' },
+        leap: { type: 'string', description: 'true = lunarMonth is the leap month (闰月).' },
+      }),
+      invoke: (a) => c.chinese.lunar(a as never),
+    },
+    {
+      name: 'chinese.segment',
+      description: 'Segment Chinese text into words (中文分词 / 切词) for search indexing, keyword extraction and word counts. Body: { text (up to 5000 chars), includePunctuation?, top? (1-100, default 20) }. Returns the words in order, counts and the top-N word frequencies (词频). Dictionary-based (Unicode ICU), deterministic; handles mixed Chinese/English and both scripts. No part-of-speech tagging or new-word discovery: names and new terms outside the dictionary split into single characters.',
+      inputSchema: s('Chinese segment', {
+        text: { type: 'string', description: 'Text to segment (up to 5000 characters).' },
+        includePunctuation: { type: 'boolean', description: 'Also return punctuation. Default false.' },
+        top: { type: 'integer', description: 'Top-N frequencies. Default 20.' },
+      }, ['text']),
+      invoke: (a) => c.chinese.segment(a as never),
+    },
   ]
   return t
 }

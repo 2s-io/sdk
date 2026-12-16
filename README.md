@@ -1,5 +1,7 @@
 # 2s.io SDK
 
+**English** · [简体中文](./README.zh-CN.md)
+
 [![Smithery](https://img.shields.io/badge/Smithery-twosio%2Fmcp-FF5A1F)](https://smithery.ai/servers/twosio/mcp)
 [![2s-io/sdk MCP server](https://glama.ai/mcp/servers/2s-io/sdk/badges/score.svg)](https://glama.ai/mcp/servers/2s-io/sdk)
 [![LightNow capabilities](https://lightnow.ai/badge/io.github.2s-io/mcp)](https://lightnow.ai/servers/io.github.2s-io/mcp)

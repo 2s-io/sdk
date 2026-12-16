@@ -829,6 +829,16 @@ export interface Endpoints {
   }
   /** Chinese-language deterministic primitives (OpenCC + pinyin, keyless). */
   chinese: {
+    /** Is a date a working day in mainland China? Official State Council schedule incl. 调休 make-up workdays (节假日 / 补班). date defaults to today (Asia/Shanghai); days = 1-31 consecutive dates. */
+    workday(input?: { date?: string; days?: number }): R<Normalized>
+    /** Structural check of a mainland resident ID number (身份证号校验): MOD 11-2 check digit, birth date, gender, province. Format/checksum only — NOT identity verification; returned masked. */
+    idCard(input: { id: string; includeConverted?: boolean }): R<Normalized>
+    /** Validate + decode a Unified Social Credit Code (统一社会信用代码): MOD 31-3 check character, registration authority, entity type, province, organization code. Format/checksum only. */
+    uscc(input: { code: string }): R<Normalized>
+    /** Gregorian ↔ Chinese lunar calendar (农历): pass date, or lunarYear+lunarMonth+lunarDay (+leap='true'). Returns 干支 year, 生肖 zodiac, festival, solar term. 1901-2100. */
+    lunar(input?: { date?: string; lunarYear?: number; lunarMonth?: number; lunarDay?: number; leap?: string }): R<Normalized>
+    /** Chinese word segmentation (中文分词): words in order plus top-N word frequencies. text up to 5000 chars. */
+    segment(input: { text: string; includePunctuation?: boolean; top?: number }): R<Normalized>
     /** Convert Chinese between Simplified/Traditional variants. from/to: cn|tw|twp|hk|t|jp. */
     convert(input: { text: string; from: string; to: string }): R<Normalized>
     /** Detect Chinese in text — Han presence, count, and script classification (simplified/traditional/mixed/han-common). */
@@ -2247,6 +2257,11 @@ export function createEndpoints(client: TwoS): Endpoints {
       hnUser: (i) => get('news.hn-user', '/api/news/hn-user', i),
     },
     chinese: {
+      workday: (i) => get('chinese.workday', '/api/chinese/workday', i ?? {}),
+      idCard: (i) => post('chinese.id-card', '/api/chinese/id-card', i),
+      uscc: (i) => get('chinese.uscc', '/api/chinese/uscc', i),
+      lunar: (i) => get('chinese.lunar', '/api/chinese/lunar', i ?? {}),
+      segment: (i) => post('chinese.segment', '/api/chinese/segment', i),
       convert: (i) => get('chinese.convert', '/api/chinese/convert', i),
       detect: (i) => get('chinese.detect', '/api/chinese/detect', i),
       pinyin: (i) => get('chinese.pinyin', '/api/chinese/pinyin', i),

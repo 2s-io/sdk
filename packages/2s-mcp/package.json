@@ -1,6 +1,6 @@
 {
   "name": "@2sio/mcp",
-  "version": "1.84.0",
+  "version": "1.85.0",
   "mcpName": "io.github.2s-io/mcp",
   "description": "MCP server for 2s.io — 575+ pay-per-call tools for AI agents — ground-truth data, AI gateway, and agent infra (storage, locks, queues, watchers). x402 USDC on Base/Solana, no API keys, upto usage billing, free trials.",
   "license": "MIT",
@@ -23,7 +23,18 @@
     "tools",
     "2s.io",
     "usdc",
-    "base"
+    "base",
+    "api",
+    "llm-tools",
+    "agent-tools",
+    "chinese",
+    "中文",
+    "智能体",
+    "按次付费",
+    "mcp-server",
+    "cherry-studio",
+    "trae",
+    "cline"
   ],
   "type": "module",
   "main": "./dist/index.js",
@@ -52,7 +63,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@2sio/sdk": "^1.84.0",
+    "@2sio/sdk": "^1.85.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "viem": "^2.0.0",
     "zod": "^4.6.7"

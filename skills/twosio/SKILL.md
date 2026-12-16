@@ -73,7 +73,7 @@ Settlement info (transaction hash, network, success bool) comes back in the `pay
 
 ## Endpoint quick reference
 
-Full live catalog: `curl https://2s.io/api/directory` (free) or read https://2s.io/api/openapi (OpenAPI 3.1). To find the endpoint for a task in plain language: `GET /api/search/endpoints?q=<task>` ($0.0025).
+Full live catalog: `curl https://2s.io/api/directory` (free) or read https://2s.io/api/openapi (OpenAPI 3.1). To find the endpoint for a task in plain language: `GET /api/search/endpoints?q=<task>` ($0.0025). The query can be Chinese (e.g. `q=人民币汇率`); Chinese docs live at https://2s.io/zh and https://2s.io/llms-zh.txt.
 
 ### Law + compliance
 

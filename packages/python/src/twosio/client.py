@@ -6164,6 +6164,51 @@ class _Country(_Group):
 
 
 class _Chinese(_Group):
+    def workday(self, *, date: str | None = None, days: int | None = None) -> CallResult:
+        """Is a date a working day in mainland China? Official State Council schedule incl. make-up workdays (节假日 / 调休 / 补班). date defaults to today (Asia/Shanghai); days = 1-31 consecutive dates."""
+        query: dict = {}
+        if date is not None:
+            query["date"] = date
+        if days is not None:
+            query["days"] = days
+        return self._c.request("GET", "/api/chinese/workday", endpoint="chinese.workday", query=query)
+
+    def id_card(self, *, id: str, includeConverted: bool | None = None) -> CallResult:
+        """Structural check of a mainland resident ID number (身份证号校验): check digit, birth date, gender, province. Format/checksum only, NOT identity verification; the number comes back masked."""
+        body: dict = {"id": id}
+        if includeConverted is not None:
+            body["includeConverted"] = includeConverted
+        return self._c.request("POST", "/api/chinese/id-card", endpoint="chinese.id-card", body=body)
+
+    def uscc(self, *, code: str) -> CallResult:
+        """Validate + decode a Unified Social Credit Code (统一社会信用代码): check character, registration authority, entity type, province, organization code. Format/checksum only."""
+        query: dict = {"code": code}
+        return self._c.request("GET", "/api/chinese/uscc", endpoint="chinese.uscc", query=query)
+
+    def lunar(self, *, date: str | None = None, lunarYear: int | None = None, lunarMonth: int | None = None, lunarDay: int | None = None, leap: str | None = None) -> CallResult:
+        """Gregorian <-> Chinese lunar calendar (农历). Pass date, or lunarYear + lunarMonth + lunarDay (+ leap="true"). Returns ganzhi year, zodiac, festival, solar term. 1901-2100."""
+        query: dict = {}
+        if date is not None:
+            query["date"] = date
+        if lunarYear is not None:
+            query["lunarYear"] = lunarYear
+        if lunarMonth is not None:
+            query["lunarMonth"] = lunarMonth
+        if lunarDay is not None:
+            query["lunarDay"] = lunarDay
+        if leap is not None:
+            query["leap"] = leap
+        return self._c.request("GET", "/api/chinese/lunar", endpoint="chinese.lunar", query=query)
+
+    def segment(self, *, text: str, includePunctuation: bool | None = None, top: int | None = None) -> CallResult:
+        """Chinese word segmentation (中文分词): words in order plus top-N word frequencies. text up to 5000 chars."""
+        body: dict = {"text": text}
+        if includePunctuation is not None:
+            body["includePunctuation"] = includePunctuation
+        if top is not None:
+            body["top"] = top
+        return self._c.request("POST", "/api/chinese/segment", endpoint="chinese.segment", body=body)
+
     def convert(self, *, text: str, from_: str, to: str) -> CallResult:
         """Convert Chinese text between variants (cn|tw|twp|hk|t|jp). from_=source, to=target."""
         return self._c.request(

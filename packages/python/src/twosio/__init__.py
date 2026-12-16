@@ -47,4 +47,4 @@ __all__ = [
     "payment_amount_usd",
     "validate_base_url",
 ]
-__version__ = "1.84.0"
+__version__ = "1.85.0"

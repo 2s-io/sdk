@@ -1,5 +1,7 @@
 # @2sio/mcp
 
+中文文档 / Chinese docs: <https://2s.io/zh> · [README.zh-CN](https://github.com/2s-io/sdk/blob/main/README.zh-CN.md)
+
 **MCP server for [2s.io](https://2s.io) — gives any MCP-aware agent 575+ pay-per-call tools: more ground-truth data than any other x402 API, a full AI gateway (chat, image, multi-model consensus), and agent infrastructure (storage, locks, queues, schedules, watchers).**
 
 **upto billing (new on 2s):** AI endpoints also accept the x402 `upto` scheme — authorize the quoted max, get settled for your **actual usage** (a real on-chain example settled at 1/42nd of the quote). Exact-scheme calls work unchanged.
